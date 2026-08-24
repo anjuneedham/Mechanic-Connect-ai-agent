@@ -1,0 +1,45 @@
+{
+  "tasks": {
+    "bundle-config": "deno run --allow-read --allow-write scripts/bundle-config.ts",
+    "sync-config": "deno run --allow-net --allow-env --allow-read scripts/sync-config.ts",
+    "readiness": "deno run --allow-read --allow-env scripts/readiness.ts",
+    "report": "deno run --allow-net --allow-env --allow-read scripts/report.ts",
+    "backfill": "deno run --allow-net --allow-env --allow-read scripts/backfill.ts",
+    "test": "deno test --allow-read --allow-env --allow-import tests/",
+    "check": "deno check --allow-import supabase/functions/whatsapp-agent/*.ts scripts/*.ts tests/*.ts",
+    "fmt": "deno fmt",
+    "lint": "deno lint",
+    "predeploy": "deno task bundle-config && deno task check && deno task test",
+    "live-check": "deno run --allow-net --allow-env --allow-read scripts/live-check.ts"
+  },
+  "fmt": {
+    "lineWidth": 100,
+    "indentWidth": 2,
+    "semiColons": true,
+    "singleQuote": false,
+    "exclude": [
+      "supabase/functions/whatsapp-agent/bundled-config.ts",
+      "config/"
+    ]
+  },
+  "lint": {
+    "exclude": [
+      "supabase/functions/whatsapp-agent/bundled-config.ts"
+    ],
+    "rules": {
+      "exclude": [
+        "no-import-prefix"
+      ]
+    }
+  },
+  "imports": {
+    "@anthropic-ai/sdk": "npm:@anthropic-ai/sdk@^0.70.0"
+  },
+  "compilerOptions": {
+    "strict": true,
+    "lib": [
+      "deno.window",
+      "deno.ns"
+    ]
+  }
+}

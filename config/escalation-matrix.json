@@ -1,0 +1,81 @@
+{
+  "$schema_version": 2,
+  "$note": "The KB's AI Escalation & Responsibility Matrix, verbatim. `situation` and `required_action` are the table's own words. Read at runtime by escalate.ts; NOT compiled into code. The client may edit this file (or the mc_config.escalation_matrix row) without a redeploy.",
+  "$source": "Mechanic_Connect_AI_Knowledge_Base_and_Escalation_Matrix_V1.docx — 'MECHANIC CONNECT AI ESCALATION & RESPONSIBILITY MATRIX', First 30-Day Campaign, Version 1",
+  "$purpose": "Ensure every enquiry, lead, booking, service request and technical issue has a clearly assigned owner and appropriate escalation process.",
+
+  "defaults": { "owner": "MC_ADMIN", "priority": 4, "notify": "immediate" },
+
+  "notification_policy": {
+    "$note": "Escalation operating hours and expected human response time are UNSUPPLIED (KB §22). Until they are, EVERY priority notifies immediately and the customer is told a team member will follow up WITHOUT a stated timeframe.",
+    "hours": null,
+    "expected_response_time": null,
+    "active": { "P1": "immediate", "P2": "immediate", "P3": "immediate", "P4": "immediate" },
+    "intended_once_hours_supplied": {
+      "P1": "immediate",
+      "P2": "within_the_hour",
+      "P3": "next_working_window",
+      "P4": "next_working_window"
+    }
+  },
+
+  "priorities": {
+    "1": { "label": "URGENT", "scope": "Stranded customers, roadside requests requiring immediate coordination, safety concerns, active-service payment failures and serious complaints." },
+    "2": { "label": "SALES / CONVERSION", "scope": "Customers ready to book, purchase a part, approve repairs, request a quotation, join as a provider or discuss fleet/corporate services." },
+    "3": { "label": "SUPPORT", "scope": "App difficulties, booking problems, incomplete service requests, technical issues and quotation clarification." },
+    "4": { "label": "GENERAL", "scope": "FAQs, automotive education, general app information and early-stage enquiries." }
+  },
+
+  "responsibility_summary": {
+    "AI_AGENT": "First response, approved information, lead qualification, information capture, app guidance and escalation.",
+    "MC_ADMIN": "Central operational owner for qualified leads, roadside coordination, provider onboarding, complaints, unresolved app issues and commercial follow-up.",
+    "OHPEL": "Inspections, physical automotive services, OH-PEL quotations, repairs, parts, reports and related customer follow-up.",
+    "PROVIDER": "Mechanics / Roadside Agents / Garages — Fulfil confirmed service requests according to the approved Mechanic Connect process.",
+    "YARDSCALE": "Campaign execution, website conversion pathways, AI configuration, lead capture, attribution, reporting and marketing optimisation.",
+    "APP_TECH": "Application bugs, system errors and technical functionality outside YardScale's website/AI scope.",
+    "OHPEL_MGMT": "OH-PEL service-related complaint investigation and approved resolution.",
+    "MC_MGMT": "Fleet/corporate and commercial partnership decisions, approved answers, and knowledge-base additions."
+  },
+
+  "rules": [
+    { "id": "E01", "situation": "General Enquiry", "owner": "AI_AGENT", "priority": 4, "lead_types": ["GENERAL_ENQUIRY"], "required_action": "Answer approved FAQs, explain services, identify the customer need and direct to the appropriate service. Escalate questions outside the approved knowledge base.", "escalates": false },
+    { "id": "E02", "situation": "Roadside Assistance Enquiry", "owner": "MC_ADMIN", "ai_first": true, "priority": 1, "lead_types": ["ROAD_SIDE_LEAD"], "required_action": "AI confirms customer safety and collects name, contact, location, vehicle and problem. Admin coordinates the request and confirms provider availability where human intervention is required." },
+    { "id": "E03", "situation": "Urgent / Stranded Customer", "owner": "MC_ADMIN", "priority": 1, "lead_types": ["ROAD_SIDE_LEAD"], "triggers": ["stranded", "cannot_complete_process", "location_unconfirmed", "agent_unsure"], "required_action": "AI captures essential information quickly and marks the enquiry urgent. Human follow-up takes priority. Never claim a mechanic has been dispatched unless confirmed." },
+    { "id": "E04", "situation": "Roadside Job Fulfilment", "owner": "PROVIDER", "priority": 1, "lead_types": ["ROAD_SIDE_LEAD"], "required_action": "Approved provider accepts and fulfils the confirmed request and supplies required job/status information through the approved process." },
+    { "id": "E05", "situation": "J$1,500 15-Point Inspection Enquiry", "owner": "AI_AGENT", "priority": 2, "lead_types": ["INSPECTION_LEAD"], "required_action": "Explain the promotional inspection, collect customer/vehicle details and guide the customer through the Mechanic Connect booking process.", "escalates": false },
+    { "id": "E06", "situation": "15-Point Inspection Service", "owner": "OHPEL", "priority": 2, "lead_types": ["INSPECTION_LEAD"], "triggers": ["ready_to_book", "inspection_points_requested"], "required_action": "Confirm availability, perform inspection, provide findings/report, prepare recommendations or quotation and conduct appropriate customer follow-up." },
+    { "id": "E07", "situation": "No Inspection Slots / Booking Difficulty", "owner": "MC_ADMIN", "also": ["OHPEL"], "priority": 3, "lead_types": ["INSPECTION_LEAD", "APP_SUPPORT"], "triggers": ["no_slots"], "required_action": "AI captures attempted date and issue. Admin assists with app/process issues and OH-PEL confirms availability where necessary." },
+    { "id": "E08", "situation": "Parts Request", "owner": "MC_ADMIN", "ai_first": true, "priority": 2, "lead_types": ["PARTS_LEAD"], "required_action": "Collect name, contact, year, make, model, chassis/VIN, required part and location. Admin coordinates sourcing/routing where required." },
+    { "id": "E09", "situation": "Parts Price / Availability", "owner": "OHPEL", "also": ["MC_ADMIN"], "priority": 2, "lead_types": ["PARTS_LEAD"], "triggers": ["pricing_confirmation_needed", "availability_confirmation_needed"], "required_action": "Confirm exact part, availability and price. AI must never invent a price or guarantee compatibility without verification." },
+    { "id": "E10", "situation": "Parts Delivery", "owner": "MC_ADMIN", "priority": 2, "lead_types": ["PARTS_LEAD"], "triggers": ["delivery_confirmation_needed"], "required_action": "Coordinate confirmed delivery arrangements. Delivery times and charges are communicated only once confirmed." },
+    { "id": "E11", "situation": "Mechanic Recruitment", "owner": "MC_ADMIN", "priority": 2, "lead_types": ["MECHANIC_LEAD"], "required_action": "AI collects applicant details, location, experience, expertise, mobility and roadside availability. Admin reviews, screens and manages onboarding." },
+    { "id": "E12", "situation": "Roadside Agent Recruitment", "owner": "MC_ADMIN", "priority": 2, "lead_types": ["MECHANIC_LEAD"], "required_action": "Review experience, operating area, transportation, tools, availability and suitability before activation." },
+    { "id": "E13", "situation": "Garage Recruitment", "owner": "MC_ADMIN", "priority": 2, "lead_types": ["GARAGE_LEAD"], "required_action": "AI explains platform and approved commission structure, collects garage information and passes qualified lead for onboarding." },
+    { "id": "E14", "situation": "Apprenticeship / Willing to Learn", "owner": "MC_ADMIN", "also": ["OHPEL"], "priority": 3, "lead_types": ["APPRENTICESHIP_LEAD"], "required_action": "AI collects applicant information without guaranteeing placement. Management reviews suitability and available opportunities." },
+    { "id": "E15", "situation": "Customer App Help", "owner": "MC_ADMIN", "ai_first": true, "priority": 3, "lead_types": ["APP_SUPPORT"], "required_action": "AI provides approved step-by-step guidance. Unresolved account, booking or service-request issues are escalated." },
+    { "id": "E16", "situation": "Garage App Help", "owner": "MC_ADMIN", "ai_first": true, "priority": 3, "lead_types": ["APP_SUPPORT"], "required_action": "AI provides approved guidance. Account, quotation, job-status or workflow problems requiring intervention are escalated." },
+    { "id": "E17", "situation": "Technical App Failure", "owner": "MC_ADMIN", "also": ["APP_TECH"], "priority": 3, "lead_types": ["APP_SUPPORT"], "triggers": ["app_malfunction", "login_problem", "booking_not_appearing", "provider_access_issue"], "required_action": "AI collects device, app, action attempted, error and screenshots. Admin determines whether escalation to the app technical team is required." },
+    { "id": "E18", "situation": "Website / AI Technical Issue", "owner": "YARDSCALE", "priority": 3, "lead_types": ["*"], "triggers": ["agent_error", "guardrail_double_block", "channel_failure"], "required_action": "Correct website, enquiry-agent, lead-capture, tracking or marketing-technology problems within YardScale's scope." },
+    { "id": "E19", "situation": "OH-PEL Service Enquiry", "owner": "OHPEL", "ai_first": true, "priority": 2, "lead_types": ["OHPEL_LEAD", "SERVICE_LEAD"], "required_action": "AI explains approved services and captures vehicle/problem information. OH-PEL owns quotation, booking and physical service conversion." },
+    { "id": "E20", "situation": "Repair Pricing", "owner": "OHPEL", "also": ["PROVIDER"], "priority": 2, "lead_types": ["SERVICE_LEAD", "OHPEL_LEAD"], "triggers": ["quotation_requested", "pricing_confirmation_needed"], "required_action": "AI collects information but does not invent repair prices. Service provider prepares or confirms the quotation." },
+    { "id": "E21", "situation": "Customer Ready to Book / Purchase", "owner": "MC_ADMIN", "also": ["OHPEL"], "priority": 2, "lead_types": ["*"], "triggers": ["ready_to_book", "ready_to_purchase"], "required_action": "Treat as a high-priority conversion lead. Confirm availability, pricing or next required action promptly." },
+    { "id": "E22", "situation": "Complaint / Poor Service", "owner": "MC_ADMIN", "priority": 1, "lead_types": ["*"], "triggers": ["complaint", "customer_dissatisfied"], "required_action": "AI acknowledges concern, collects facts and escalates without arguing, blaming or admitting liability. Admin owns customer communication and investigation." },
+    { "id": "E23", "situation": "OH-PEL Complaint", "owner": "OHPEL_MGMT", "priority": 1, "lead_types": ["*"], "triggers": ["complaint_ohpel"], "required_action": "Investigate service-related complaint and provide necessary information/resolution through the approved process." },
+    { "id": "E24", "situation": "Payment / Refund Dispute", "owner": "MC_ADMIN", "priority": 1, "lead_types": ["*"], "triggers": ["payment_failure", "refund_request", "payment_dispute"], "required_action": "AI captures basic transaction information but never promises a refund. Admin investigates and coordinates resolution." },
+    { "id": "E25", "situation": "Customer Requests a Human", "owner": "MC_ADMIN", "priority": 2, "lead_types": ["HUMAN_ESCALATION", "*"], "triggers": ["human_requested"], "required_action": "AI should not resist. Capture name, contact, reason and relevant vehicle/service details for handoff." },
+    { "id": "E26", "situation": "Fleet / Corporate Enquiry", "owner": "MC_MGMT", "priority": 2, "lead_types": ["SERVICE_LEAD", "OHPEL_LEAD", "GENERAL_ENQUIRY"], "triggers": ["fleet_enquiry"], "required_action": "AI collects company, contact person, fleet size and service requirement. Treat as a qualified commercial lead requiring human follow-up." },
+    { "id": "E27", "situation": "AI Does Not Know the Answer", "owner": "MC_ADMIN", "priority": 4, "lead_types": ["*"], "triggers": ["outside_knowledge_base"], "required_action": "AI states that confirmation is required rather than guessing. Management provides the approved answer and decides whether to add it to the knowledge base." },
+    { "id": "E28", "situation": "Campaign Lead Tracking", "owner": "YARDSCALE", "priority": 4, "lead_types": ["*"], "required_action": "Track lead source, campaign, enquiry type and conversion performance using agreed campaign tags.", "escalates": false },
+    { "id": "E29", "situation": "Completed Transaction Verification", "owner": "MC_ADMIN", "also": ["OHPEL"], "priority": 4, "lead_types": ["*"], "required_action": "Confirm which enquiries became bookings, completed jobs and revenue so reporting reflects actual business results.", "escalates": false },
+    { "id": "E30", "situation": "Campaign Reporting & Optimisation", "owner": "YARDSCALE", "priority": 4, "lead_types": ["*"], "required_action": "Report awareness, leads, bookings, conversions, cost per lead, cost per customer and attributable revenue; recommend campaign adjustments.", "escalates": false }
+  ],
+
+  "$trigger_note": "`triggers` are the machine-readable reasons escalate.ts matches on; they are this build's addition, not KB text. `escalates: false` marks rows that describe standing ownership rather than a handoff event — matching one of those never writes an mc_escalations row.",
+
+  "roadside_p1_triggers": {
+    "$note": "KB §5: 'Escalate when the customer is stranded and cannot complete the process, provider availability needs confirmation, towing/recovery is required, pricing needs confirmation, location cannot be confirmed, an accident is reported, the customer is dissatisfied, or the AI cannot confidently determine the next step.'",
+    "triggers": ["stranded", "cannot_complete_process", "provider_availability_needed", "towing_required", "pricing_confirmation_needed", "location_unconfirmed", "accident_reported", "customer_dissatisfied", "agent_unsure"],
+    "priority": 1,
+    "owner": "MC_ADMIN"
+  }
+}

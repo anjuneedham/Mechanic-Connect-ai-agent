@@ -1,0 +1,49 @@
+{
+  "$schema_version": 2,
+  "$note": "The ONLY facts this agent may assert (spec §5). A value of null means UNSUPPLIED and BLOCKED: the agent must capture the enquiry and say confirmation is required. Never fill a null with a plausible guess. Every null is a live blocker tracked in pending.json. Editable without a redeploy via the mc_config.approved_facts row — see README.",
+  "prices": {
+    "inspection_promo_jmd": 1500,
+    "inspection_standard_jmd": 3000,
+    "garage_commission_pct": 15,
+    "garage_commission_min_jmd": 500,
+    "garage_commission_max_jmd": 25000,
+    "$kb_ref": "inspection_promo_jmd §6 promotional; inspection_standard_jmd §6 outside the app; commission §8"
+  },
+  "services_ohpel": [
+    "15-Point Vehicle Inspection",
+    "General servicing",
+    "Vehicle repairs",
+    "Diagnostics",
+    "Brake services",
+    "Suspension/frontend services",
+    "Tyre services",
+    "Battery-related services",
+    "Parts",
+    "Preventative maintenance",
+    "Selected fleet services"
+  ],
+  "inspection_points": [],
+  "contact": {
+    "whatsapp": "876-470-3144",
+    "website": "https://mechanic-connectja.mechanic-connect.net",
+    "$kb_ref": "§15"
+  },
+  "hours": null,
+  "location": null,
+  "roadside_coverage": null,
+  "roadside_pricing": null,
+  "delivery_areas": null,
+  "delivery_charges": null,
+  "payment_methods": null,
+  "app_links": {
+    "customer": null,
+    "garage": null
+  },
+  "$kb_ref": "Prices §6/§8/§12 · services §11 · contact §15 · inspection points §6 (deliberately empty)",
+  "inspection_points_note": "KB §6: 'The final official list of 15 inspection points must be approved by OH-PEL management before the AI lists them individually. Do not invent inspection points.' Keep this array empty until OH-PEL management signs the list off.",
+  "roadside_services": null,
+  "onboarding_requirements": null,
+  "apprenticeship_eligibility": null,
+  "faqs": null,
+  "privacy_language": null
+}
