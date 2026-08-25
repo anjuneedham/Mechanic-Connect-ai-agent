@@ -1,0 +1,11 @@
+# Mechanic Connect JA — production robots.txt
+# The staging copy has its own robots.txt with "Disallow: /" and every staging page
+# carries a noindex meta tag (build prompt §6.3). Do not copy this file into /staging/.
+
+User-agent: *
+Allow: /
+Disallow: /submit.php
+Disallow: /thanks.php
+Disallow: /mc-leads/
+
+Sitemap: https://mechanic-connectja.mechanic-connect.net/sitemap.xml

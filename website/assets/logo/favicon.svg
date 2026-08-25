@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Mechanic Connect JA">
+<!-- FILL ME — favicon derived from the official logo mark, plus a 180x180 PNG at
+     assets/logo/apple-touch-icon.png. This stand-in is the initials only. -->
+<rect width="64" height="64" rx="12" fill="#12161c"/>
+<text x="32" y="43" text-anchor="middle" font-family="Archivo, Arial Black, sans-serif"
+      font-weight="900" font-size="30" fill="#ff6a13">MC</text>
+</svg>

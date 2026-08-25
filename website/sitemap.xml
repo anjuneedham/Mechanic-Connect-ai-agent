@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Eight pages. thanks.php, submit.php and 404.php are deliberately absent. -->
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://mechanic-connectja.mechanic-connect.net/</loc><priority>1.0</priority></url>
+  <url><loc>https://mechanic-connectja.mechanic-connect.net/roadside</loc><priority>0.9</priority></url>
+  <url><loc>https://mechanic-connectja.mechanic-connect.net/inspection</loc><priority>0.9</priority></url>
+  <url><loc>https://mechanic-connectja.mechanic-connect.net/parts</loc><priority>0.8</priority></url>
+  <url><loc>https://mechanic-connectja.mechanic-connect.net/services</loc><priority>0.7</priority></url>
+  <url><loc>https://mechanic-connectja.mechanic-connect.net/join</loc><priority>0.7</priority></url>
+  <url><loc>https://mechanic-connectja.mechanic-connect.net/apps</loc><priority>0.6</priority></url>
+  <url><loc>https://mechanic-connectja.mechanic-connect.net/faq</loc><priority>0.6</priority></url>
+</urlset>

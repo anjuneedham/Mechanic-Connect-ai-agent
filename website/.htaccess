@@ -1,0 +1,85 @@
+# =============================================================================
+# Mechanic Connect JA — Apache configuration for Hostinger shared hosting.
+#
+# Clean URLs, HTTPS, compression, caching and the 404 document. Every directive
+# is wrapped in an <IfModule> so a module that is not loaded degrades to "no
+# rewrite" rather than a 500 on the whole site.
+# =============================================================================
+
+Options -Indexes
+DirectoryIndex index.php index.html
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+
+  # --- HTTPS ---------------------------------------------------------------
+  # HTTP_X_FORWARDED_PROTO is what Hostinger's proxy sets; HTTPS covers the
+  # direct case. Checking both avoids a redirect loop behind the proxy.
+  RewriteCond %{HTTPS} !=on
+  RewriteCond %{HTTP:X-Forwarded-Proto} !=https
+  RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+
+  # --- clean URLs ----------------------------------------------------------
+  # /roadside serves roadside.php. Query strings (?src=) are carried through by
+  # default, so campaign links keep working.
+  RewriteCond %{REQUEST_FILENAME} !-f
+  RewriteCond %{REQUEST_FILENAME} !-d
+  RewriteRule ^([a-z0-9-]+)/?$ $1.php [L]
+
+  # Canonical: strip a typed ".php" so both forms don't get indexed.
+  RewriteCond %{THE_REQUEST} "\s/+([a-z0-9-]+)\.php[\s?]" [NC]
+  RewriteRule ^ /%1 [R=301,L]
+
+  # Never expose the partials directory.
+  RewriteRule ^partials/ - [F,L]
+</IfModule>
+
+ErrorDocument 404 /404.php
+
+# --- lead data ---------------------------------------------------------------
+# mc-leads lives outside public_html, so this is belt and braces for the case
+# where it is ever moved inside the webroot by accident.
+<IfModule mod_alias.c>
+  RedirectMatch 404 ^/mc-leads/
+</IfModule>
+<FilesMatch "\.(csv|log)$">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
+# --- compression -------------------------------------------------------------
+<IfModule mod_deflate.c>
+  AddOutputFilterByType DEFLATE text/html text/plain text/xml text/css
+  AddOutputFilterByType DEFLATE application/javascript application/json
+  AddOutputFilterByType DEFLATE image/svg+xml application/xml
+</IfModule>
+
+# --- caching -----------------------------------------------------------------
+# styles.css and app.js are requested with a ?v= query, so bump that version in
+# partials/head.php and partials/footer.php after editing either file.
+<IfModule mod_expires.c>
+  ExpiresActive On
+  ExpiresByType text/css                "access plus 1 year"
+  ExpiresByType application/javascript  "access plus 1 year"
+  ExpiresByType image/jpeg              "access plus 1 year"
+  ExpiresByType image/png               "access plus 1 year"
+  ExpiresByType image/webp              "access plus 1 year"
+  ExpiresByType image/svg+xml           "access plus 1 year"
+  ExpiresByType font/woff2              "access plus 1 year"
+  ExpiresByType text/html               "access plus 0 seconds"
+</IfModule>
+
+<IfModule mod_headers.c>
+  Header set X-Content-Type-Options "nosniff"
+  Header set Referrer-Policy "strict-origin-when-cross-origin"
+  Header always set X-Frame-Options "SAMEORIGIN"
+  # Long cache for fingerprinted static assets only.
+  <FilesMatch "\.(css|js|jpg|jpeg|png|webp|svg|woff2)$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </FilesMatch>
+</IfModule>

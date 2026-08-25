@@ -3,3 +3,7 @@
 *.log
 .DS_Store
 node_modules/
+
+# website build artefacts
+website/.checkout/
+mc-leads/
