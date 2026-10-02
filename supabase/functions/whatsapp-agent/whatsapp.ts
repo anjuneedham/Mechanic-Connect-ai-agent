@@ -4,7 +4,7 @@
  * Also holds webhook signature verification. Hard gate §14.10: no unverified payload is
  * processed, ever.
  */
-import { env, requireEnv } from "./config.ts";
+import { clientEnv, env } from "./config.ts";
 import type { InboundMessage } from "./types.ts";
 
 const GRAPH = () => `https://graph.facebook.com/${env("GRAPH_API_VERSION", "v21.0")}`;
@@ -13,6 +13,8 @@ export interface WaOptions {
   phoneNumberId?: string;
   token?: string;
   fetchImpl?: typeof fetch;
+  /** Resolves credentials per client: WHATSAPP_ACCESS_TOKEN_<SLUG>, then the shared var. */
+  clientSlug?: string | null;
 }
 
 export class WhatsApp {
@@ -21,9 +23,16 @@ export class WhatsApp {
   readonly #fetch: typeof fetch;
 
   constructor(opts: WaOptions = {}) {
-    this.#id = opts.phoneNumberId ?? requireEnv("WHATSAPP_PHONE_NUMBER_ID");
-    this.#token = opts.token ?? requireEnv("WHATSAPP_ACCESS_TOKEN");
+    const slug = opts.clientSlug ?? null;
+    this.#id = opts.phoneNumberId ?? clientEnv(slug, "WHATSAPP_PHONE_NUMBER_ID");
+    this.#token = opts.token ?? clientEnv(slug, "WHATSAPP_ACCESS_TOKEN");
     this.#fetch = opts.fetchImpl ?? fetch;
+    if (!this.#id || !this.#token) {
+      throw new Error(
+        `Missing WhatsApp credentials for client "${slug ?? "default"}": set ` +
+          `WHATSAPP_PHONE_NUMBER_ID and WHATSAPP_ACCESS_TOKEN (optionally suffixed per client)`,
+      );
+    }
   }
 
   async #post(path: string, body: unknown): Promise<Record<string, unknown>> {
@@ -88,14 +97,67 @@ export class WhatsApp {
     }
   }
 
-  /** Resolve a media id to a short-lived download URL. */
-  async mediaUrl(mediaId: string): Promise<{ url: string; mimeType: string } | null> {
+  /**
+   * Resolve a media id to a short-lived download URL.
+   *
+   * `fileSize` matters: the webhook carries no audio duration, so it is the only way to
+   * refuse an over-long voice note BEFORE paying to download and transcribe it.
+   */
+  async mediaUrl(
+    mediaId: string,
+  ): Promise<{ url: string; mimeType: string; fileSize: number | null } | null> {
     const res = await this.#fetch(`${GRAPH()}/${mediaId}`, {
       headers: { Authorization: `Bearer ${this.#token}` },
     });
     if (!res.ok) return null;
-    const j = await res.json() as { url?: string; mime_type?: string };
-    return j.url ? { url: j.url, mimeType: j.mime_type ?? "application/octet-stream" } : null;
+    const j = await res.json() as { url?: string; mime_type?: string; file_size?: number | string };
+    if (!j.url) return null;
+    const size = typeof j.file_size === "string" ? Number(j.file_size) : j.file_size;
+    return {
+      url: j.url,
+      mimeType: j.mime_type ?? "application/octet-stream",
+      fileSize: Number.isFinite(size) ? (size as number) : null,
+    };
+  }
+
+  /**
+   * Upload bytes and get a media id back, for sending a voice note.
+   *
+   * WhatsApp renders audio/ogg with the Opus codec as a true voice note (waveform, press to
+   * play). Other audio types arrive as a playable attachment instead, which is why tts.ts
+   * verifies the container before we get here.
+   */
+  async uploadMedia(
+    bytes: Uint8Array<ArrayBuffer>,
+    mimeType: string,
+    filename = "reply.ogg",
+  ): Promise<string | null> {
+    const form = new FormData();
+    form.append("messaging_product", "whatsapp");
+    form.append("type", mimeType);
+    form.append("file", new Blob([bytes], { type: mimeType }), filename);
+
+    const res = await this.#fetch(`${GRAPH()}/${this.#id}/media`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.#token}` },
+      body: form,
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`whatsapp media upload -> ${res.status}: ${text.slice(0, 300)}`);
+    return (text ? JSON.parse(text) : {}).id ?? null;
+  }
+
+  /** Send a previously uploaded audio media id as a voice note. */
+  async sendAudio(to: string, mediaId: string): Promise<string | null> {
+    const out = await this.#post(`/${this.#id}/messages`, {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to,
+      type: "audio",
+      audio: { id: mediaId },
+    });
+    const msgs = out.messages as Array<{ id?: string }> | undefined;
+    return msgs?.[0]?.id ?? null;
   }
 
   /** Media downloads need the bearer token even on the returned CDN URL. */
@@ -151,6 +213,27 @@ export async function verifySignature(
     await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(rawBody)),
   );
   return timingSafeEqual(mac, expected);
+}
+
+/**
+ * Verify against several candidate app secrets.
+ *
+ * One webhook URL can serve several clients, and each client's WhatsApp app lives in their
+ * own Business Manager with its own secret (the ownership rule). The client cannot be known
+ * before the body is parsed, and the body must not be parsed before it is verified — so the
+ * only correct order is to try each configured secret and accept if any matches. A payload
+ * that matches none is rejected, exactly as before.
+ */
+export async function verifyAnySignature(
+  rawBody: string,
+  headerValue: string | null,
+  appSecrets: string[],
+): Promise<boolean> {
+  for (const secret of appSecrets) {
+    if (!secret) continue;
+    if (await verifySignature(rawBody, headerValue, secret)) return true;
+  }
+  return false;
 }
 
 // ------------------------------------------------------------------ parsing

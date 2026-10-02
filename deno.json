@@ -10,7 +10,8 @@
     "fmt": "deno fmt",
     "lint": "deno lint",
     "predeploy": "deno task bundle-config && deno task check && deno task test",
-    "live-check": "deno run --allow-net --allow-env --allow-read scripts/live-check.ts"
+    "live-check": "deno run --allow-net --allow-env --allow-read scripts/live-check.ts",
+    "voice-test": "deno run --allow-net --allow-env --allow-read --allow-write scripts/voice-test.ts"
   },
   "fmt": {
     "lineWidth": 100,
@@ -19,12 +20,14 @@
     "singleQuote": false,
     "exclude": [
       "supabase/functions/whatsapp-agent/bundled-config.ts",
-      "config/"
+      "config/",
+      "website/"
     ]
   },
   "lint": {
     "exclude": [
-      "supabase/functions/whatsapp-agent/bundled-config.ts"
+      "supabase/functions/whatsapp-agent/bundled-config.ts",
+      "website/"
     ],
     "rules": {
       "exclude": [

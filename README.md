@@ -83,7 +83,9 @@ supabase/functions/whatsapp-agent/
   guardrails.ts       deterministic output filter — G1..G7
   classify.ts         lead type, campaign tag, source, roadside intent
   escalate.ts         the responsibility matrix as data
-  voice.ts            inbound voice note transcription (+ outbound stub)
+  voice.ts            inbound voice note transcription (Whisper default, Deepgram swappable)
+  tts.ts              outbound voice replies (ElevenLabs), off by default
+  hours.ts            business hours + promo validity, in the client's timezone
   templates.ts        follow-up eligibility and template sends
   whatsapp.ts         Cloud API client + webhook signature verification
   db.ts               minimal PostgREST client
@@ -91,15 +93,17 @@ supabase/functions/whatsapp-agent/
   cost.ts             model and WhatsApp cost accounting
   types.ts            shared types
   bundled-config.ts   GENERATED — deploy-time snapshot of /config
-config/
-  knowledge-base.md      the KB, verbatim, versioned
+config/clients/<slug>/   one folder per client — this is the whole onboarding unit
+  client.json            voice toggle, handoff contact, business hours, promo end date
+  knowledge-base.md      that client's KB, verbatim, versioned
   approved-facts.json    the ONLY facts the agent may assert
   approved-messages.json strings sent verbatim, each cited to its KB section
-  escalation-matrix.json the KB's 30-row matrix as data
-  pending.json           KB §22 blockers + three build blockers
+  escalation-matrix.json the client's responsibility matrix as data
+  pending.json           go-live blockers
 supabase/migrations/     schema
-scripts/                 readiness · report · backfill · sync-config · bundle-config · live-check
-tests/                   guardrail + hard-gate suites
+scripts/                 readiness · report · backfill · sync-config · bundle-config
+                         live-check · voice-test
+tests/                   guardrail + hard-gate + voice suites (92 tests)
 ```
 
 ---
@@ -207,26 +211,72 @@ hours pass.
 
 ## 7. Voice notes
 
-**Inbound is built.** Audio is downloaded, transcribed, stored in `mc_messages.transcript`, and
-processed as ordinary text. The reply is always text. If transcription fails or confidence is below
-`STT_MIN_CONFIDENCE`, the agent asks the customer to type the key detail — it never guesses at the
-audio. On a roadside call a mis-heard location is dangerous.
+### Inbound — built
 
-The vendor is pluggable (`STT_PROVIDER=openai_compatible|deepgram`) because the account must be in
-the client's name and the vendor is not chosen yet. While it is unset, voice notes get the approved
-"please type it" reply.
+A customer sends a voice note; the agent downloads it, transcribes it, stores the transcript in
+`mc_messages.transcript`, and then runs **the same pipeline a typed message runs**. There is no
+second reply path, so every guardrail, the roadside safety opener and the lead classification all
+apply identically.
 
-**Outbound synthetic voice is deliberately excluded from v1:**
+- **OpenAI Whisper is the default**, behind a provider interface. `STT_PROVIDER=deepgram` swaps it,
+  per client if you want, with no code change.
+- **Jamaican English and Patois** are biased for via Whisper's `prompt` field, built from
+  `client.json` → `stt.prompt_hint` (local vocabulary, parish names, common vehicle makes). It is a
+  hint, not a filter — it improves accuracy and cannot invent content. For Deepgram the same hint is
+  converted into `keywords` boosts.
+- **Low confidence is a failure, not input.** Below `STT_MIN_CONFIDENCE` the agent asks the customer
+  to type the key detail. On a roadside call a mis-heard location is dangerous, so this is a hard
+  stop rather than a best-effort guess.
+- **Length is capped before download.** The webhook carries no duration, so the cap
+  (`VOICE_MAX_SECONDS`, default 120) is applied to the media `file_size` against
+  `VOICE_ASSUMED_BITRATE_KBPS`. An over-long note is refused with approved wording and costs nothing
+  to transcribe. The exact duration comes back from Whisper afterwards and is what gets billed.
 
-1. Every reply in this system is a carefully hedged non-commitment. A synthetic human voice makes a
-   hedge sound like a promise — precisely the liability G2–G4 exist to prevent.
-2. It doubles the vendor stack for a channel where text is already native.
-3. Text is searchable, reviewable and exportable; the KB requires every conversation to be logged
-   and reviewable.
+### Outbound — built, off by default
 
-`voice.ts` exports a stubbed `synthesize()` so it can be added later without restructuring.
+Set `voice.reply_with_voice: true` and a `voice.voice_id` in a client's `client.json`, plus
+`ELEVENLABS_API_KEY`. Then replies go out as WhatsApp voice notes.
 
----
+It is off by default for a reason worth keeping in mind: every reply in this system is a carefully
+hedged non-commitment, and a synthetic human voice makes a hedge sound like a promise — exactly the
+liability G2–G4 exist to prevent. Turn it on knowingly.
+
+**Spoken text is not written text**, so the reply is reshaped before synthesis:
+
+- Emoji and markdown are stripped. The KB §3 menu is emoji-led and nine items long, which is
+  unusable aloud.
+- At most **three options**, joined as speech: "roadside assistance, the inspection, or a part —
+  which one?"
+- Currency shorthand is spoken: `J$1,500` becomes "1,500 Jamaican dollars".
+- The model is told _before it writes_ that the reply will be spoken, so it writes for the ear in
+  the first place rather than having prose mangled afterwards.
+
+Three replies stay as text even with voice on: one containing a **link** (useless as audio, and
+splitting into voice-plus-text would double the per-message bill), one longer than
+`max_reply_chars`, and an empty one.
+
+**Format is the constraint that matters.** WhatsApp renders only Ogg/Opus as a true voice note, and
+Supabase Edge Functions are Deno isolates — there is no ffmpeg and no subprocess, so nothing can be
+transcoded. ElevenLabs must therefore return `output_format=opus_48000_*` (its own default is mp3).
+The bytes are checked for the `OggS` capture pattern in two places — inside the provider and again
+at the send site — and anything else falls back to text. A customer getting the answer as text is a
+non-event; a customer getting a broken audio file is not.
+
+### Testing it without WhatsApp
+
+```bash
+deno task voice-test -- --file sample.ogg            # full round trip
+deno task voice-test -- --text "car dead pon highway"  # skip transcription
+deno task voice-test -- --text "..." --speak --out reply.ogg
+deno task voice-test -- --text "..." --offline       # no API keys needed
+```
+
+It prints each stage separately — transcribe, classify, agent, guardrails, TTS, cost — so a failure
+tells you which stage broke. `--out` writes the audio so you can play it and send it to yourself to
+confirm it renders as a voice note rather than a file attachment.
+
+To get a sample: send yourself a WhatsApp voice note, then Export chat → attach media. WhatsApp
+exports voice notes as `.opus`/`.ogg`, which is what the Cloud API delivers.
 
 ## 8. Follow-ups and message templates
 
@@ -278,7 +328,7 @@ To change an approved price, a matrix row, a piece of wording, or the knowledge 
 To change it in the repo instead (recommended, so the change is in version control):
 
 ```bash
-$EDITOR config/approved-facts.json
+$EDITOR config/clients/mechanic-connect/approved-facts.json
 deno task bundle-config && deno task sync-config
 ```
 
@@ -287,6 +337,50 @@ deno task bundle-config && deno task sync-config
 **A careless edit is live in a minute.** Change one thing, then watch one conversation.
 
 ---
+
+## 9a. Onboarding a new client
+
+One folder and one config entry. No code change.
+
+```bash
+cp -r config/clients/mechanic-connect config/clients/acme-rentals
+$EDITOR config/clients/acme-rentals/client.json       # slug, name, hours, handoff, voice
+$EDITOR config/clients/acme-rentals/knowledge-base.md # their approved KB, verbatim
+$EDITOR config/clients/acme-rentals/approved-facts.json
+$EDITOR config/clients/acme-rentals/approved-messages.json
+$EDITOR config/clients/acme-rentals/escalation-matrix.json
+$EDITOR config/clients/acme-rentals/pending.json
+
+deno task bundle-config          # picks the new folder up automatically
+deno task readiness -- --client acme-rentals
+deno task test
+supabase functions deploy whatsapp-agent --no-verify-jwt
+deno task sync-config -- --client acme-rentals
+```
+
+Then set the client's WhatsApp credentials with their slug suffix:
+
+```bash
+WHATSAPP_PHONE_NUMBER_ID_ACME_RENTALS=...
+WHATSAPP_ACCESS_TOKEN_ACME_RENTALS=...
+WHATSAPP_APP_SECRET_ACME_RENTALS=...
+```
+
+**How routing works.** The inbound webhook's `metadata.phone_number_id` is matched against each
+`client.json` (`whatsapp.phone_number_id`), then against each `WHATSAPP_PHONE_NUMBER_ID_<SLUG>`,
+then `DEFAULT_CLIENT_SLUG`. With exactly one client configured, everything routes to it. With
+several configured and no match, the payload is **not processed** — answering one client's customer
+out of another client's knowledge base would be worse than not answering. That shows up in the logs
+as `webhook.unroutable`.
+
+**What is isolated per client:** the knowledge base and system prompt, approved facts and figures,
+the escalation matrix and handoff destination, business hours and promo dates, voice settings,
+contacts, conversations, leads and messages. `mc_contacts.wa_id` is unique _per client_, so the same
+person can be a customer of two clients without their threads merging.
+
+**What is shared:** the Supabase project, the function deployment, and — unless you suffix them —
+the Anthropic, Whisper and ElevenLabs keys. Per the ownership rule, give each client their own keys
+and suffix them.
 
 ## 10. Reporting
 
@@ -324,7 +418,26 @@ Rough shape per turn at a >80% hit rate: cache read ~7,500 tokens ($0.00075) + a
 uncached input + ~150 output tokens ($0.00075). Order of **$0.002 per turn**, so a 10-turn roadside
 conversation lands around **2 US cents**.
 
-The levers, in order of size:
+### A voice conversation
+
+Three costs stack on a voice turn, and the first two dominate:
+
+| Component                               | Rate                       | A 20-second voice note, 10-turn conversation |
+| --------------------------------------- | -------------------------- | -------------------------------------------- |
+| Whisper transcription                   | $0.006/min                 | 10 × 20s = 200s ≈ **$0.020**                 |
+| Claude (Haiku, cached)                  | $1/$5 per MTok             | ~**$0.020**                                  |
+| ElevenLabs, **if voice replies are on** | ~$0.165/1k chars           | 10 × ~250 chars ≈ **$0.41**                  |
+| WhatsApp messages                       | free in the service window | $0.000                                       |
+
+So a **text-reply voice conversation costs about 4 US cents** — roughly double a typed one, and
+transcription is the smaller half of that. Turning on **voice replies multiplies the cost by about
+ten**, and TTS becomes 90% of the bill. That is the single biggest cost decision in this system; it
+is why `reply_with_voice` is off by default and per client.
+
+Levers specific to voice: the length cap (`VOICE_MAX_SECONDS`) bounds the worst case, and
+`max_reply_chars` bounds the TTS bill per reply. Both are per client.
+
+The general levers, in order of size:
 
 1. **Cache hit rate.** If `usage.cache_read_input_tokens` is 0 across a conversation, something
    volatile has crept into the cached prefix — a timestamp, a conversation id, a reordered tool
@@ -348,7 +461,8 @@ depends on it.
 
 ## 12. Hard gates
 
-Run `deno task test` — 57 tests, all passing.
+Run `deno task test` — **92 tests, all passing** (57 original + 35 for voice, hours, promo expiry
+and client routing).
 
 | #  | Gate                                                        | Where                           |
 | -- | ----------------------------------------------------------- | ------------------------------- |

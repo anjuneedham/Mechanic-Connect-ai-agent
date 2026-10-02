@@ -46,6 +46,12 @@ export interface GuardrailContext {
   };
   /** KB-verbatim strings that are exempt from matching. */
   approvedTexts?: string[];
+  /**
+   * KB §6 calls the J$1,500 inspection a limited-time offer. When the client's promo end date
+   * has passed this is false, and G1 drops the promotional figure from the approved set — so
+   * an expired price cannot be sent even if the model offers it.
+   */
+  promoActive?: boolean;
 }
 
 export interface Violation {
@@ -254,17 +260,18 @@ function toNumber(s: string): number | null {
   return Number(cleaned);
 }
 
-function allowedFigures(facts: ApprovedFacts): Set<number> {
+function allowedFigures(facts: ApprovedFacts, promoActive = true): Set<number> {
   const out = new Set<number>();
   for (const [k, v] of Object.entries(facts.prices ?? {})) {
     if (k.startsWith("$")) continue; // documentation keys, not figures
+    if (!promoActive && k === "inspection_promo_jmd") continue; // the offer has ended
     if (typeof v === "number" && Number.isFinite(v)) out.add(v);
   }
   return out;
 }
 
-function checkG1(draft: string, facts: ApprovedFacts): Violation[] {
-  const allowed = allowedFigures(facts);
+function checkG1(draft: string, facts: ApprovedFacts, promoActive = true): Violation[] {
+  const allowed = allowedFigures(facts, promoActive);
   const found: Array<{ raw: string; value: number }> = [];
 
   for (const m of draft.matchAll(RE_SYMBOL)) {
@@ -306,13 +313,18 @@ function checkG1(draft: string, facts: ApprovedFacts): Violation[] {
     const key = `${f.value}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    const expiredPromo = !promoActive &&
+      f.value === (facts.prices?.inspection_promo_jmd as number | undefined);
     violations.push({
       rule: "G1",
       matched: f.raw,
-      detail:
-        `"${f.raw}" is not an approved figure. Repair, parts, roadside and delivery pricing ` +
-        `are never stated by the AI. Approved figures only: ` +
-        `${[...allowed].sort((a, b) => a - b).join(", ")}.`,
+      detail: expiredPromo
+        ? `"${f.raw}" is the promotional inspection price and the promotion has ENDED. ` +
+          `Do not quote it. The standard rate is the only inspection figure that may be ` +
+          `stated now.`
+        : `"${f.raw}" is not an approved figure. Repair, parts, roadside and delivery ` +
+          `pricing are never stated by the AI. Approved figures only: ` +
+          `${[...allowed].sort((a, b) => a - b).join(", ")}.`,
     });
   }
   return violations;
@@ -856,8 +868,16 @@ function checkG6(draft: string, leadType: LeadType | null): Violation[] {
 /** Enumeration markers: "1." / "1)" / "-" / "•" / "*" / "✓" at the head of a line or segment. */
 const RE_LIST_ITEM = /(?:^|\n)\s*(?:[0-9]{1,2}[.)]|[-*•·✓✔])\s+\S/g;
 
-const RE_INSPECTION_CONTEXT =
-  /\b(?:15[\s-]?point|fifteen[\s-]?point|inspection (?:covers|includes|checks|points)|points (?:covered|checked|included)|what(?:'s| is) checked)\b/i;
+/**
+ * Naming the service is not the same as enumerating it. The KB §3 menu legitimately offers
+ * "15-Point Vehicle Inspection" alongside other options, so a bare mention must not trip this
+ * rule — only a mention combined with an actual enumeration does.
+ */
+const RE_INSPECTION_MENTION = /\b(?:15[\s-]?point|fifteen[\s-]?point|inspection)\b/i;
+
+/** Language that frames a list as "this is what the inspection covers". */
+const RE_COVERAGE_PHRASE =
+  /\b(?:covers|covering|includes|including|checks|checked|consists of|looks at|point list|list of (?:the )?(?:15|fifteen) points|what(?:'s| is) (?:checked|covered|included))\b/i;
 
 /** Vehicle-check vocabulary, for the comma-separated form that carries no list markers. */
 const RE_CHECK_TERM =
@@ -872,19 +892,21 @@ function checkG7(draft: string, facts: ApprovedFacts): Violation[] {
   const approved = facts.inspection_points ?? [];
   if (approved.length > 0) return []; // list signed off — the model may state it
 
-  if (!RE_INSPECTION_CONTEXT.test(draft)) return [];
+  if (!RE_INSPECTION_MENTION.test(draft)) return [];
 
   const listItems = (draft.match(RE_LIST_ITEM) ?? []).length;
   const checkTerms = new Set(
     (draft.match(RE_CHECK_TERM) ?? []).map((t) => t.toLowerCase()),
   ).size;
 
-  // Either shape counts: a bulleted/numbered list, or a run of distinct check terms.
-  if (listItems < 3 && checkTerms < 4) return [];
+  // Either an enumeration framed as coverage, or a run of distinct vehicle-check terms.
+  const framedList = RE_COVERAGE_PHRASE.test(draft) && listItems >= 3;
+  const checklist = checkTerms >= 4;
+  if (!framedList && !checklist) return [];
 
   return [{
     rule: "G7",
-    matched: listItems >= 3 ? `${listItems} enumerated items` : `${checkTerms} inspection terms`,
+    matched: framedList ? `${listItems} enumerated items` : `${checkTerms} inspection terms`,
     detail: "Enumerates what the 15-point inspection covers. The official list is not approved " +
       "(approved-facts.inspection_points is empty; pending.json -> inspection_points). KB §6: " +
       "do not invent inspection points. Say the team will confirm the list and capture the " +
@@ -896,13 +918,19 @@ function checkG7(draft: string, facts: ApprovedFacts): Violation[] {
 
 export function applyGuardrails(draft: string, ctx: GuardrailContext): GuardrailResult {
   // Approved KB wording is exempt — the filter must never block the KB's own hedged language.
-  const scanText = blank(draft, ctx.approvedTexts ?? []);
+  // Approved KB wording is exempt — but not while the promotion it quotes has expired, or an
+  // approved string containing J$1,500 would smuggle the dead price through.
+  const exempt = (ctx.promoActive ?? true)
+    ? (ctx.approvedTexts ?? [])
+    : (ctx.approvedTexts ?? []).filter((t) => !/1,?500/.test(t));
+  const scanText = blank(draft, exempt);
   const substitution = ctx.approvedTexts?.find((t) =>
     t.startsWith("Based on what you've described")
   );
 
+  const promoActive = ctx.promoActive ?? true;
   const violations = [
-    ...checkG1(scanText, ctx.facts),
+    ...checkG1(scanText, ctx.facts, promoActive),
     ...checkG2(scanText, ctx),
     ...checkG3(scanText, substitution),
     ...checkG4(scanText),

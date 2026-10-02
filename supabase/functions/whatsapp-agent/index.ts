@@ -14,9 +14,19 @@
  * only after the escalation row exists and the notification succeeded.
  */
 import Anthropic from "npm:@anthropic-ai/sdk@^0.70.0";
-import { approvedMessage, env, envBool, loadConfig, type LoadedConfig } from "./config.ts";
+import {
+  approvedMessage,
+  clientEnv,
+  env,
+  envBool,
+  fillMessage,
+  knownSlugs,
+  loadConfig,
+  type LoadedConfig,
+  resolveClientSlug,
+} from "./config.ts";
 import { Db, eq } from "./db.ts";
-import { parseWebhook, verifySignature, WhatsApp } from "./whatsapp.ts";
+import { parseWebhook, verifyAnySignature, WhatsApp } from "./whatsapp.ts";
 import {
   agentShouldStaySilent,
   billableCategory,
@@ -28,9 +38,24 @@ import { applyGuardrails, type GuardrailContext, type Violation } from "./guardr
 import { Escalator, type Trigger } from "./escalate.ts";
 import { Agent, type ToolCall, type TurnState } from "./agent.ts";
 import { FollowUps, isOptOut } from "./templates.ts";
-import { transcribeVoiceNote, usable } from "./voice.ts";
-import { cacheHitRate, modelCostUsd, round8, whatsappCostUsd } from "./cost.ts";
-import type { InboundMessage, LeadType, Usage } from "./types.ts";
+import {
+  failureMessageKey,
+  maxSeconds,
+  transcribeVoiceNote,
+  type Transcription,
+  usable,
+} from "./voice.ts";
+import { isOggOpus, shouldSpeak, type TtsProvider, ttsProvider } from "./tts.ts";
+import { nextOpenDescription, openState, promoActive } from "./hours.ts";
+import {
+  cacheHitRate,
+  modelCostUsd,
+  round8,
+  sttCostUsd,
+  ttsCostUsd,
+  whatsappCostUsd,
+} from "./cost.ts";
+import type { ClientConfig, InboundMessage, LeadType, Usage } from "./types.ts";
 
 const log = (event: string, data: Record<string, unknown> = {}) =>
   console.log(JSON.stringify({ event, ts: new Date().toISOString(), ...data }));
@@ -56,6 +81,17 @@ export async function handleRequest(req: Request): Promise<Response> {
     if (req.headers.get("x-cron-secret") !== env("CRON_SECRET")) {
       return new Response("forbidden", { status: 403 });
     }
+    // KB §18 templates exist, but nothing auto-sends until this is switched on deliberately.
+    if (!envBool("FOLLOW_UPS_ENABLED", false)) {
+      log("followups.disabled", {});
+      return Response.json({
+        enabled: false,
+        candidates: 0,
+        sent: 0,
+        results: [],
+        note: "FOLLOW_UPS_ENABLED is false — templates are defined but nothing is sent.",
+      });
+    }
     return await runFollowUps();
   }
 
@@ -64,11 +100,13 @@ export async function handleRequest(req: Request): Promise<Response> {
   // Hard gate §14.10: the signature is verified over the RAW body, and nothing is parsed or
   // processed before it passes.
   const raw = await req.text();
-  const ok = await verifySignature(
-    raw,
-    req.headers.get("x-hub-signature-256"),
+  // Multi-tenant: each client's WhatsApp app lives in their own Business Manager with its own
+  // secret, and the client cannot be known until the body is parsed — which must not happen
+  // before verification. So try every configured secret; a payload matching none is rejected.
+  const ok = await verifyAnySignature(raw, req.headers.get("x-hub-signature-256"), [
     env("WHATSAPP_APP_SECRET"),
-  );
+    ...knownSlugs().map((slug) => clientEnv(slug, "WHATSAPP_APP_SECRET")),
+  ]);
   if (!ok) {
     log("webhook.signature_rejected", { bytes: raw.length });
     return new Response("invalid signature", { status: 401 });
@@ -102,6 +140,8 @@ export interface Deps {
   wa: WhatsApp;
   agent: Agent;
   adminWaId: string | null;
+  /** null disables outbound voice regardless of client config. */
+  tts: TtsProvider | null;
 }
 
 export async function handlePayload(payload: unknown, deps?: Partial<Deps>): Promise<void> {
@@ -109,13 +149,28 @@ export async function handlePayload(payload: unknown, deps?: Partial<Deps>): Pro
   if (!parsed.messages.length) return;
 
   const db = deps?.db ?? new Db();
-  const cfg = deps?.cfg ?? await loadConfig(() => db.configRows());
-  const wa = deps?.wa ?? new WhatsApp();
-  const agent = deps?.agent ?? new Agent();
+
+  // Which client does this webhook belong to? With several clients configured and no match,
+  // we stop: answering one client's customer out of another client's knowledge base would be
+  // worse than not answering.
+  const slug = deps?.cfg?.slug ?? resolveClientSlug(parsed.phoneNumberId);
+  if (!slug) {
+    log("webhook.unroutable", {
+      phone_number_id: parsed.phoneNumberId,
+      known_clients: knownSlugs(),
+    });
+    return;
+  }
+
+  const cfg = deps?.cfg ?? await loadConfig(slug, (s) => db.configRows(s));
+  const wa = deps?.wa ?? new WhatsApp({ clientSlug: slug });
+  const agent = deps?.agent ?? new Agent(undefined, undefined, slug);
+  const tts = deps?.tts !== undefined ? deps.tts : ttsProvider(slug);
+  // KB §14 destination, per client, with the legacy shared env var as a fallback.
   const adminWaId = deps?.adminWaId !== undefined
     ? deps.adminWaId
-    : env("ADMIN_WHATSAPP_NUMBER") || null;
-  const convs = new Conversations(db);
+    : cfg.client.handoff?.whatsapp || clientEnv(slug, "ADMIN_WHATSAPP_NUMBER") || null;
+  const convs = new Conversations(db, slug);
   const esc = new Escalator(db, wa, cfg, adminWaId);
 
   for (const msg of parsed.messages) {
@@ -129,7 +184,7 @@ export async function handlePayload(payload: unknown, deps?: Partial<Deps>): Pro
 
     try {
       if (msg.isEcho) await handleEcho(db, convs, esc, msg);
-      else await handleInbound(db, cfg, wa, convs, esc, agent, msg);
+      else await handleInbound(db, cfg, wa, convs, esc, agent, tts, msg);
     } catch (e) {
       log("turn.error", {
         wa_message_id: msg.waMessageId,
@@ -177,6 +232,7 @@ async function handleInbound(
   convs: Conversations,
   esc: Escalator,
   agent: Agent,
+  tts: TtsProvider | null,
   msg: InboundMessage,
 ): Promise<void> {
   const thread = await convs.open(msg);
@@ -184,24 +240,34 @@ async function handleInbound(
 
   await wa.markRead(msg.waMessageId);
 
-  // ---- voice notes (spec §10.1). Transcribe, store, then treat as ordinary text.
+  // ---- voice notes. Transcribe, store, then treat the transcript as ordinary text so it
+  // goes through exactly the same pipeline a typed message does.
   let text = msg.text;
   let transcript: string | null = null;
-  let transcriptConfidence: number | null = null;
-  let transcriptionFailed = false;
+  let voice: Transcription | null = null;
+  const inboundWasVoice = msg.type === "audio" && !!msg.mediaId;
 
-  if (msg.type === "audio" && msg.mediaId) {
-    const t = await transcribeVoiceNote(wa, msg.mediaId);
-    transcriptConfidence = t.confidence;
-    if (usable(t)) {
-      transcript = t.text;
-      text = t.text;
+  if (inboundWasVoice) {
+    voice = await transcribeVoiceNote(wa, msg.mediaId!, {
+      slug: cfg.slug,
+      client: cfg.client,
+    });
+    if (usable(voice)) {
+      transcript = voice.text;
+      text = voice.text;
+      log("voice.transcribed", {
+        provider: voice.provider,
+        seconds: voice.durationSeconds,
+        confidence: voice.confidence,
+        chars: voice.text?.length ?? 0,
+      });
     } else {
-      transcriptionFailed = true;
       log("voice.unusable", {
-        provider: t.provider,
-        confidence: t.confidence,
-        error: t.error,
+        provider: voice.provider,
+        failure: voice.failure,
+        confidence: voice.confidence,
+        seconds: voice.durationSeconds,
+        error: voice.error,
       });
     }
   }
@@ -213,6 +279,9 @@ async function handleInbound(
     text = text ? `${text}\n${loc}` : loc;
   }
 
+  // Transcription is billed by audio length, so it is a real cost on an INBOUND message —
+  // the only thing in this system that is.
+  const sttCost = voice?.failure === "too_long" ? 0 : sttCostUsd(voice?.durationSeconds ?? null);
   await db.insert("mc_messages", {
     conversation_id: conversation.id,
     direction: "inbound",
@@ -221,16 +290,20 @@ async function handleInbound(
     body: msg.text,
     media_id: msg.mediaId,
     transcript,
-    transcript_confidence: transcriptConfidence,
+    transcript_confidence: voice?.confidence ?? null,
+    audio_seconds: voice?.durationSeconds ?? null,
+    audio_bytes: voice?.bytes ?? null,
+    stt_provider: voice?.provider ?? null,
+    stt_cost_usd: round8(sttCost),
     billable_category: "free",
-    cost_usd: 0,
+    cost_usd: round8(sttCost),
   });
 
   // ---- opt-out, before anything else can send.
   if (isOptOut(text)) {
     const followUps = new FollowUps(db, wa, cfg);
     const reply = await followUps.optOut(contact.id);
-    if (reply) await sendAndLog(db, wa, thread, reply, "opt_out");
+    if (reply) await sendAndLog(db, wa, thread, reply, "opt_out", { client: cfg.client });
     await convs.patch(conversation.id, { status: "closed", closed_at: new Date().toISOString() });
     return;
   }
@@ -242,6 +315,25 @@ async function handleInbound(
       conversation_id: conversation.id,
       escalated_at: conversation.escalated_at,
     });
+    return;
+  }
+
+  // ---- an unusable voice note stops here, before classification. Asking the customer to
+  // type is the honest move: a mis-heard roadside location is dangerous, and there is no text
+  // to classify. Never guess at the audio.
+  if (voice && !usable(voice)) {
+    const key = failureMessageKey(voice);
+    const raw = approvedMessage(cfg, key);
+    if (raw) {
+      await sendAndLog(
+        db,
+        wa,
+        thread,
+        fillMessage(raw, { max_seconds: String(maxSeconds(cfg.slug)) }),
+        key,
+        { client: cfg.client, tts },
+      );
+    }
     return;
   }
 
@@ -261,12 +353,16 @@ async function handleInbound(
   if (cls.roadside && !openerSentAlready) {
     const opener = approvedMessage(cfg, "roadside_safety_opener");
     if (opener) {
-      await sendAndLog(db, wa, thread, opener, "roadside_safety_opener");
+      await sendAndLog(db, wa, thread, opener, "roadside_safety_opener", {
+        client: cfg.client,
+        tts,
+      });
       log("roadside.opener_sent", { conversation_id: conversation.id });
     }
     if (cls.emergency) {
-      await escalateAndConfirm(db, wa, esc, thread, {
+      await escalateAndConfirm(db, wa, cfg, esc, thread, {
         trigger: "accident_reported",
+        tts,
         reason: "Accident, injury, fire, smoke or medical emergency signalled on first contact.",
         summary: `First message: ${text ?? "(no text)"}`,
         leadType: "ROAD_SIDE_LEAD",
@@ -279,15 +375,6 @@ async function handleInbound(
     return;
   }
 
-  // ---- transcription failure: ask for text rather than guessing (spec §10.1).
-  if (transcriptionFailed) {
-    const key = env("STT_PROVIDER", "none") === "none"
-      ? "voice_unavailable"
-      : "transcription_failed";
-    const reply = approvedMessage(cfg, key);
-    if (reply) await sendAndLog(db, wa, thread, reply, key);
-    return;
-  }
   if (!text || !text.trim()) {
     log("turn.no_text", { wa_message_id: msg.waMessageId, type: msg.type });
     return;
@@ -295,8 +382,9 @@ async function handleInbound(
 
   // ---- immediate escalations that do not need the model at all.
   if (cls.humanRequested || cls.complaint) {
-    await escalateAndConfirm(db, wa, esc, thread, {
+    await escalateAndConfirm(db, wa, cfg, esc, thread, {
       trigger: cls.complaint ? "complaint" : "human_requested",
+      tts,
       reason: cls.complaint
         ? "Customer is complaining or dissatisfied."
         : "Customer explicitly asked for a human.",
@@ -307,7 +395,9 @@ async function handleInbound(
   }
 
   // ---- generate, filter, send.
-  await runAgentTurn(db, cfg, wa, convs, esc, agent, thread, text, leadType, cls.roadside);
+  await runAgentTurn(db, cfg, wa, convs, esc, agent, tts, thread, text, leadType, cls.roadside, {
+    inboundWasVoice,
+  });
 }
 
 // ------------------------------------------------------------------ the agent turn
@@ -319,10 +409,12 @@ async function runAgentTurn(
   convs: Conversations,
   esc: Escalator,
   agent: Agent,
+  tts: TtsProvider | null,
   thread: Thread,
   text: string,
   leadType: LeadType,
   roadside: boolean,
+  flags: { inboundWasVoice?: boolean } = {},
 ): Promise<void> {
   const { conversation, contact } = thread;
 
@@ -340,6 +432,10 @@ async function runAgentTurn(
     `select=year,make,model&${eq("contact_id", contact.id)}&order=created_at.desc`,
   );
 
+  // Will this reply be spoken? The model needs to know BEFORE it writes: a spoken reply has
+  // no bullets, no emoji, no links and at most three options.
+  const voiceMode = !!(tts && cfg.client.voice?.reply_with_voice && cfg.client.voice?.voice_id);
+
   const state: TurnState = {
     leadType,
     leadStatus: conversation.lead_status,
@@ -349,6 +445,8 @@ async function runAgentTurn(
     parish: contact.parish,
     roadsideOpenerSent: roadside,
     windowOpen: true,
+    voiceMode,
+    inboundWasVoice: flags.inboundWasVoice,
   };
 
   const usageTotal: Usage = {
@@ -460,8 +558,9 @@ async function runAgentTurn(
       reason?: string;
       summary?: string;
     };
-    const raised = await escalateAndConfirm(db, wa, esc, thread, {
+    const raised = await escalateAndConfirm(db, wa, cfg, esc, thread, {
       trigger: (input.trigger as Trigger) ?? "agent_unsure",
+      tts,
       reason: input.reason ?? "Agent requested a human.",
       summary: input.summary ?? await summarise(db, conversation.id, text),
       leadType,
@@ -491,6 +590,8 @@ async function runAgentTurn(
         usage: usageTotal,
         model,
         latencyMs: latency,
+        client: cfg.client,
+        tts,
       });
     }
   }
@@ -505,6 +606,8 @@ async function runAgentTurn(
     model_cost_usd: round8(modelCostUsd(usageTotal)),
     guardrail_violations: violations.length,
     escalated: escalationRequest !== null,
+    voice_mode: voiceMode,
+    inbound_was_voice: !!flags.inboundWasVoice,
   });
 }
 
@@ -519,6 +622,8 @@ function guardContext(
     facts: cfg.approvedFacts,
     leadType,
     handoffConfirmed,
+    // Once the client's promo end date passes, G1 stops allowing the J$1,500 figure.
+    promoActive: promoActive(cfg.client),
     // v1 has no integrations, so nothing is ever confirmed. See pending.json ->
     // integration_reality; flipping any of these on requires a real record to check.
     confirmed: {},
@@ -651,6 +756,7 @@ function scoreCompleteness(leadType: LeadType, fields: Record<string, unknown>):
 
 interface EscalateArgs {
   trigger: Trigger;
+  tts?: TtsProvider | null;
   reason: string;
   summary: string;
   leadType: LeadType | null;
@@ -666,6 +772,7 @@ interface EscalateArgs {
 async function escalateAndConfirm(
   db: Db,
   wa: WhatsApp,
+  cfg: LoadedConfig,
   esc: Escalator,
   thread: Thread,
   args: EscalateArgs,
@@ -691,13 +798,24 @@ async function escalateAndConfirm(
     notify_error: res.notifyError,
   });
 
-  // Hard gate §14.4: a failed admin notification means the customer is told nothing about a
-  // handoff. Silence is the correct outcome — a false "someone is coming" is not.
+  // A failed admin notification means the customer is told nothing about a handoff. Silence
+  // is the correct outcome — a false "someone is coming" is not. KB §14.
   if (!res.customerMessage) return null;
-  if (args.send === false) return res.customerMessage;
 
-  await sendAndLog(db, wa, thread, res.customerMessage, "handoff");
-  return res.customerMessage;
+  // Outside business hours, say so plainly and say when. Never imply someone is reading the
+  // thread at 11pm. With hours unsupplied, openState is "unknown" and nothing is added —
+  // the agent states no timeframe at all rather than inventing one.
+  let message = res.customerMessage;
+  if (openState(cfg.client) === "closed") {
+    const next = nextOpenDescription(cfg.client);
+    const notice = approvedMessage(cfg, "after_hours_notice");
+    if (next && notice) message = `${message}\n\n${fillMessage(notice, { next_open: next })}`;
+  }
+
+  if (args.send === false) return message;
+
+  await sendAndLog(db, wa, thread, message, "handoff", { client: cfg.client, tts: args.tts });
+  return message;
 }
 
 async function roadsideOpenerSent(
@@ -776,9 +894,21 @@ interface SendMeta {
   usage?: Usage;
   model?: string;
   latencyMs?: number;
+  /** Needed to decide whether this reply may be spoken, and in what voice. */
+  client?: ClientConfig;
+  tts?: TtsProvider | null;
 }
 
-/** Every outbound message is logged with its cost. mc_messages.cost_usd is not optional. */
+/**
+ * The single outbound choke point. Every reply in the system goes through here, which is why
+ * the voice branch lives here rather than in the turn logic — text handling is untouched.
+ *
+ * Voice is attempted only when the client has enabled it AND this particular reply is
+ * speakable. Any failure falls back to text: a customer getting the answer as text is a
+ * non-event, a customer getting a broken audio file is not.
+ *
+ * mc_messages.cost_usd is not optional — it carries model + synthesis + WhatsApp cost.
+ */
 async function sendAndLog(
   db: Db,
   wa: WhatsApp,
@@ -787,21 +917,72 @@ async function sendAndLog(
   kind: string,
   meta: SendMeta = {},
 ): Promise<void> {
-  const waId = await wa.sendText(thread.contact.wa_id, body);
   const category = billableCategory(thread.conversation, "free_form");
   const u = meta.usage;
-  const cost = whatsappCostUsd(category) + (u ? modelCostUsd(u) : 0);
+
+  let waId: string | null = null;
+  let spokenChars = 0;
+  let sentAs: "text" | "voice" = "text";
+
+  const decision = meta.tts && meta.client
+    ? shouldSpeak(body, meta.client)
+    : { speak: false, reason: "voice not available on this send", text: body };
+
+  if (decision.speak && meta.tts) {
+    const result = await meta.tts.synthesize(decision.text, {
+      slug: thread.conversation.client_slug ?? null,
+      client: meta.client ?? null,
+    });
+    // Verified again here, not just inside the provider: WhatsApp renders only Ogg/Opus as a
+    // voice note, there is no ffmpeg to transcode with, and a provider that returns something
+    // else must never be able to put a broken attachment in front of a customer.
+    if (result.ok && !isOggOpus(result.synthesis.bytes)) {
+      log("tts.rejected_format", {
+        mime: result.synthesis.mimeType,
+        provider: result.synthesis.provider,
+      });
+    } else if (result.ok) {
+      try {
+        const mediaId = await wa.uploadMedia(
+          result.synthesis.bytes,
+          result.synthesis.mimeType,
+          "reply.ogg",
+        );
+        if (mediaId) {
+          waId = await wa.sendAudio(thread.contact.wa_id, mediaId);
+          spokenChars = result.synthesis.characters;
+          sentAs = "voice";
+        }
+      } catch (e) {
+        log("tts.send_failed", { error: e instanceof Error ? e.message : String(e) });
+      }
+    } else {
+      log("tts.skipped", { failure: result.failure, error: result.error });
+    }
+  } else if (meta.tts && meta.client?.voice?.reply_with_voice) {
+    log("tts.not_spoken", { reason: decision.reason });
+  }
+
+  // Text is the default and the fallback. If voice did not produce a message id, the customer
+  // still gets the answer — as the written reply, not the shaped spoken one.
+  if (sentAs === "text") waId = await wa.sendText(thread.contact.wa_id, body);
+
+  const cost = whatsappCostUsd(category) + (u ? modelCostUsd(u) : 0) + ttsCostUsd(spokenChars);
 
   await db.insert("mc_messages", {
     conversation_id: thread.conversation.id,
     direction: "outbound",
     wa_message_id: waId,
-    msg_type: kind,
+    msg_type: sentAs === "voice" ? `${kind}:voice` : kind,
     body,
+    // What was actually spoken, when it differs from what was written.
+    transcript: sentAs === "voice" ? decision.text : null,
     tokens_in: u?.input_tokens ?? 0,
     tokens_out: u?.output_tokens ?? 0,
     cached_tokens: u?.cache_read_input_tokens ?? 0,
     cache_write_tokens: u?.cache_creation_input_tokens ?? 0,
+    tts_characters: spokenChars,
+    tts_cost_usd: round8(ttsCostUsd(spokenChars)),
     billable_category: category,
     cost_usd: round8(cost),
     model: meta.model ?? null,
@@ -816,11 +997,12 @@ async function sendAndLog(
 
 export async function runFollowUps(deps?: Partial<Deps>): Promise<Response> {
   const db = deps?.db ?? new Db();
-  const cfg = deps?.cfg ?? await loadConfig(() => db.configRows());
-  const wa = deps?.wa ?? new WhatsApp();
+  const slug = deps?.cfg?.slug ?? resolveClientSlug(null) ?? knownSlugs()[0];
+  const cfg = deps?.cfg ?? await loadConfig(slug, (s) => db.configRows(s));
+  const wa = deps?.wa ?? new WhatsApp({ clientSlug: slug });
   const followUps = new FollowUps(db, wa, cfg);
 
-  const candidates = await followUps.candidates();
+  const candidates = await followUps.candidates(slug);
   const results: Array<{ conversation: string; sent: boolean; reason: string }> = [];
 
   for (const conv of candidates) {

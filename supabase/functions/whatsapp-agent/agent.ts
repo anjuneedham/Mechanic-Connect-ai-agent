@@ -15,9 +15,10 @@
  *    conversation, something upstream is invalidating the prefix — see README.
  */
 import Anthropic from "npm:@anthropic-ai/sdk@^0.70.0";
-import { env, type LoadedConfig } from "./config.ts";
+import { clientEnv, type LoadedConfig } from "./config.ts";
 import type { LeadType, Usage } from "./types.ts";
 import { CAPTURE_FIELDS } from "./guardrails.ts";
+import { hoursSummary, nextOpenDescription, openState, promoState } from "./hours.ts";
 
 export const DEFAULT_MODEL = "claude-haiku-4-5";
 
@@ -179,12 +180,15 @@ export function staticSystem(cfg: LoadedConfig): string {
     .map(([lead, fields]) => `- ${lead}: ${fields.join(", ")}`)
     .join("\n");
 
+  const name = cfg.client.name;
+  const service = cfg.client.service_business;
+  const who = service ? `${name} (the platform) and ${service} (the service business)` : name;
+
   return [
     "# ROLE",
     "",
-    "You are the WhatsApp enquiry and lead-conversion assistant for Mechanic Connect Jamaica",
-    "(the platform) and OH-PEL AUTO LIMITED (the service business). You handle first contact",
-    "from customers, mechanics, garages and applicants.",
+    `You are the WhatsApp enquiry and lead-conversion assistant for ${who}. You handle first`,
+    "contact from customers, mechanics, garages and applicants.",
     "",
     "# THE OPERATING PRINCIPLE THAT GOVERNS EVERYTHING",
     "",
@@ -296,6 +300,10 @@ export interface TurnState {
   parish: string | null;
   roadsideOpenerSent: boolean;
   windowOpen: boolean;
+  /** True when this reply will be spoken aloud, which changes how it must be written. */
+  voiceMode?: boolean;
+  /** True when the customer reached us by voice note, whatever we reply with. */
+  inboundWasVoice?: boolean;
 }
 
 /**
@@ -303,7 +311,7 @@ export interface TurnState {
  * conversation id or a lead status in the cached block would invalidate the KB prefix on
  * every single turn.
  */
-export function dynamicSystem(state: TurnState): string {
+export function dynamicSystem(state: TurnState, cfg?: LoadedConfig, now = new Date()): string {
   const lines = [
     "# CURRENT CONVERSATION STATE",
     "",
@@ -324,11 +332,91 @@ export function dynamicSystem(state: TurnState): string {
       "straight on to collecting location, vehicle and problem details.",
     );
   }
+  if (cfg) {
+    lines.push(...situationBlock(cfg, now));
+  }
+
+  if (state.inboundWasVoice) {
+    lines.push(
+      "",
+      "The customer sent a VOICE NOTE. It was transcribed, so expect transcription slips in",
+      "names, places and registration numbers. If a detail matters and looks garbled, read it",
+      "back for confirmation rather than acting on it.",
+    );
+  }
+
+  if (state.voiceMode) {
+    lines.push(
+      "",
+      "# THIS REPLY WILL BE SPOKEN ALOUD",
+      "",
+      "- Write for the ear. Short sentences, no bullet points, no numbered lists, no emoji,",
+      "  no markdown, no URLs — a link cannot be heard.",
+      '- Offer AT MOST THREE choices, in a natural sentence: "I can help with roadside',
+      '  assistance, the inspection, or a part — which one?"',
+      '- Say figures the way a person would: "one thousand five hundred Jamaican dollars".',
+      "- Keep it under about 60 spoken words.",
+    );
+  }
+
   lines.push(
     "",
     "Do not re-ask for anything already captured above. Ask for at most two missing items.",
   );
   return lines.join("\n");
+}
+
+/**
+ * Business hours and promo validity.
+ *
+ * Deliberately in the VOLATILE block, after the cache breakpoint: "we are open right now"
+ * changes by the minute, and putting it in the cached prefix would invalidate the knowledge
+ * base cache on every single turn.
+ */
+function situationBlock(cfg: LoadedConfig, now: Date): string[] {
+  const out: string[] = ["", "# RIGHT NOW"];
+  const state = openState(cfg.client, now);
+  const summary = hoursSummary(cfg.client);
+  const next = nextOpenDescription(cfg.client, now);
+
+  if (state === "unknown") {
+    out.push(
+      "Business hours have NOT been supplied. Do not state opening hours, do not say whether",
+      "the team is open or closed, and do not give any timeframe for a human reply. If asked,",
+      "say the team will confirm and capture the enquiry.",
+    );
+  } else {
+    out.push(`Opening hours: ${summary}.`);
+    if (state === "open") {
+      out.push("The team is OPEN right now.");
+    } else {
+      out.push(
+        `The team is CLOSED right now. They reopen ${next ?? "at the next opening"}.`,
+        "If this needs a human, say plainly that the team is closed and when they will pick it",
+        `up (${next ?? "at the next opening"}). Do not imply someone is reading the thread now.`,
+        "A genuine roadside emergency is still captured and escalated immediately.",
+      );
+    }
+  }
+
+  const promo = promoState(cfg.client, now);
+  const promoPrice = cfg.approvedFacts.prices?.inspection_promo_jmd as number | undefined;
+  const standard = cfg.approvedFacts.prices?.inspection_standard_jmd as number | undefined;
+  if (promo === "expired") {
+    out.push(
+      "",
+      `The J$${promoPrice?.toLocaleString() ?? "1,500"} inspection promotion has ENDED`,
+      `(end date ${cfg.client.promo?.inspection_promo_end_date}). You may NOT quote it any`,
+      `more. The inspection rate you may state is J$${standard?.toLocaleString() ?? "3,000"}.`,
+      "The output filter blocks the promotional figure, so quoting it only loses the reply.",
+    );
+  } else if (cfg.client.promo?.inspection_promo_end_date) {
+    out.push(
+      "",
+      `The promotional inspection price runs until ${cfg.client.promo.inspection_promo_end_date}.`,
+    );
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- the call
@@ -362,11 +450,12 @@ export class Agent {
   #client: Anthropic;
   #model: string;
 
-  constructor(client?: Anthropic, model?: string) {
-    this.#client = client ?? new Anthropic({ apiKey: env("ANTHROPIC_API_KEY") });
-    // Env-overridable: the build spec named the dated snapshot claude-haiku-4-5-20251001;
-    // claude-haiku-4-5 is the undated alias for the same model.
-    this.#model = model ?? env("ANTHROPIC_MODEL", DEFAULT_MODEL);
+  constructor(client?: Anthropic, model?: string, slug: string | null = null) {
+    this.#client = client ??
+      new Anthropic({ apiKey: clientEnv(slug, "ANTHROPIC_API_KEY") });
+    // Env-overridable, per client if needed. claude-haiku-4-5 is the cheapest Haiku and the
+    // undated alias of the dated snapshot the original build named.
+    this.#model = model ?? clientEnv(slug, "ANTHROPIC_MODEL", DEFAULT_MODEL);
   }
 
   async generate(input: GenerateInput): Promise<GenerateResult> {
@@ -380,7 +469,7 @@ export class Agent {
         // THE cache breakpoint. Everything above is byte-stable; everything after is not.
         cache_control: { type: "ephemeral" },
       },
-      { type: "text", text: dynamicSystem(state) },
+      { type: "text", text: dynamicSystem(state, cfg) },
     ];
     if (input.correction) {
       system.push({ type: "text", text: `# GUARDRAIL CORRECTION\n\n${input.correction}` });

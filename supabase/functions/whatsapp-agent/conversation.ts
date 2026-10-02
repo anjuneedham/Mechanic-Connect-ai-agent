@@ -76,7 +76,12 @@ export function agentShouldStaySilent(conv: Conversation, now = Date.now()): boo
 }
 
 export class Conversations {
-  constructor(private db: Db) {}
+  /**
+   * `slug` scopes every lookup. Without it, the same customer messaging two different
+   * clients on this deployment would share one contact row and one conversation history —
+   * one client's customer reading another client's thread.
+   */
+  constructor(private db: Db, private slug: string) {}
 
   /** Get or create the contact and the open conversation for an inbound message. */
   async open(msg: InboundMessage): Promise<Thread> {
@@ -84,10 +89,12 @@ export class Conversations {
 
     let contact = await this.db.selectOne<Contact>(
       "mc_contacts",
-      `select=id,wa_id,name,phone,parish,opted_out&${eq("wa_id", msg.waId)}`,
+      `select=id,client_slug,wa_id,name,phone,parish,opted_out&${eq("wa_id", msg.waId)}` +
+        `&${eq("client_slug", this.slug)}`,
     );
     if (!contact) {
       contact = await this.db.insert<Contact>("mc_contacts", {
+        client_slug: this.slug,
         wa_id: msg.waId,
         name: msg.profileName,
         phone: msg.waId,
@@ -111,6 +118,7 @@ export class Conversations {
       isNew = true;
       const src = resolveSource(msg.referral, refFromText(msg.text));
       conv = await this.db.insert<Conversation>("mc_conversations", {
+        client_slug: this.slug,
         contact_id: contact.id,
         status: "open",
         entry_point: src.entryPoint,
@@ -154,7 +162,8 @@ export class Conversations {
   async find(waId: string): Promise<Thread | null> {
     const contact = await this.db.selectOne<Contact>(
       "mc_contacts",
-      `select=id,wa_id,name,phone,parish,opted_out&${eq("wa_id", waId)}`,
+      `select=id,client_slug,wa_id,name,phone,parish,opted_out&${eq("wa_id", waId)}` +
+        `&${eq("client_slug", this.slug)}`,
     );
     if (!contact) return null;
     const conv = await this.db.selectOne<Conversation>(

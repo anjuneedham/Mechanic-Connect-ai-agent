@@ -31,8 +31,11 @@ const JA_OFFSET = "-05:00";
 const fromTs = `${from}T00:00:00${JA_OFFSET}`;
 const toTs = `${to}T23:59:59${JA_OFFSET}`;
 
+const client = flag("client");
 const db = new Db();
 const range = (col: string) => `${col}=gte.${fromTs}&${col}=lte.${toTs}`;
+/** Conversations are per client; everything else inherits scope through them. */
+const clientFilter = client ? `&client_slug=eq.${encodeURIComponent(client)}` : "";
 
 const conversations = await db.select<{
   id: string;
@@ -48,12 +51,12 @@ const conversations = await db.select<{
 }>(
   "mc_conversations",
   `select=id,lead_type,lead_status,campaign_tag,source,entry_point,escalated_at,` +
-    `last_inbound_at,last_outbound_at,follow_ups_sent&${range("created_at")}`,
+    `last_inbound_at,last_outbound_at,follow_ups_sent&${range("created_at")}${clientFilter}`,
 );
 
 const ids = new Set(conversations.map((c) => c.id));
 
-const messages = await db.select<{
+const allMessages = await db.select<{
   conversation_id: string;
   direction: string;
   body: string | null;
@@ -63,13 +66,19 @@ const messages = await db.select<{
   tokens_in: number;
   tokens_out: number;
   cached_tokens: number;
+  msg_type: string | null;
+  audio_seconds: number | null;
+  stt_cost_usd: string | number | null;
+  tts_characters: number | null;
+  tts_cost_usd: string | number | null;
 }>(
   "mc_messages",
   `select=conversation_id,direction,body,transcript,billable_category,cost_usd,tokens_in,` +
-    `tokens_out,cached_tokens&${range("created_at")}`,
+    `tokens_out,cached_tokens,msg_type,audio_seconds,stt_cost_usd,tts_characters,tts_cost_usd` +
+    `&${range("created_at")}`,
 );
 
-const escalations = await db.select<{
+const allEscalations = await db.select<{
   conversation_id: string;
   priority: number;
   owner: string;
@@ -80,15 +89,29 @@ const escalations = await db.select<{
   `select=conversation_id,priority,owner,resolved_at,notified_at&${range("created_at")}`,
 );
 
-const guardrails = await db.select<{ rule_id: string; action_taken: string }>(
+const allGuardrails = await db.select<
+  { rule_id: string; action_taken: string; conversation_id: string }
+>(
   "mc_guardrail_events",
-  `select=rule_id,action_taken&${range("created_at")}`,
+  `select=rule_id,action_taken,conversation_id&${range("created_at")}`,
 );
 
-const leads = await db.select<{ conversation_id: string; lead_type: string; completeness: number }>(
+const allLeads = await db.select<
+  { conversation_id: string; lead_type: string; completeness: number }
+>(
   "mc_leads",
   `select=conversation_id,lead_type,completeness&${range("created_at")}`,
 );
+
+// Messages, escalations, guardrail events and leads carry no client_slug of their own — they
+// are scoped by the conversation they belong to, which is already filtered above.
+const mine = <T extends { conversation_id: string }>(rows: T[]): T[] =>
+  client ? rows.filter((r) => ids.has(r.conversation_id)) : rows;
+
+const messages = mine(allMessages);
+const escalations = mine(allEscalations);
+const guardrails = mine(allGuardrails);
+const leads = mine(allLeads);
 
 // ---------------------------------------------------------------- aggregate
 
@@ -184,7 +207,17 @@ const report = {
     escalations_notification_failed: escalations.filter((e) => !e.notified_at).length,
     escalations_unresolved: escalations.filter((e) => !e.resolved_at).length,
     follow_ups_sent: conversations.reduce((s, c) => s + (c.follow_ups_sent ?? 0), 0),
-    voice_notes_received: messages.filter((m) => m.transcript !== null).length,
+    voice_notes_received: messages.filter(
+      (m) => m.direction === "inbound" && m.transcript !== null,
+    ).length,
+    voice_replies_sent: messages.filter((m) => (m.msg_type ?? "").endsWith(":voice")).length,
+    audio_minutes_transcribed: round(
+      messages.reduce((s, m) => s + (m.audio_seconds ?? 0), 0) / 60,
+      2,
+    ),
+    transcription_cost_usd: round(messages.reduce((s, m) => s + num(m.stt_cost_usd ?? 0), 0), 4),
+    tts_characters: messages.reduce((s, m) => s + (m.tts_characters ?? 0), 0),
+    tts_cost_usd: round(messages.reduce((s, m) => s + num(m.tts_cost_usd ?? 0), 0), 4),
     lead_completeness_avg: leads.length
       ? round(leads.reduce((s, l) => s + (l.completeness ?? 0), 0) / leads.length, 2)
       : 0,
@@ -202,7 +235,7 @@ const line = (label: string, value: unknown) =>
   console.log(`  ${label.padEnd(46, ".")} ${fmt(value)}`);
 
 console.log(`\nMECHANIC CONNECT — AI PERFORMANCE REPORT`);
-console.log(`${from} to ${to}  (America/Jamaica)\n`);
+console.log(`${from} to ${to}  (America/Jamaica)${client ? `  ·  client ${client}` : ""}\n`);
 
 console.log("KB §20 SUCCESS METRICS");
 line("Total AI conversations", report.kb_20_metrics.total_conversations);
@@ -244,7 +277,12 @@ line("Billable messages sent", report.operational.billable_messages_sent);
 line("Outbound messages total", report.operational.outbound_messages_total);
 line("Prompt cache hit rate", report.operational.prompt_cache_hit_rate);
 line("Follow-ups sent", report.operational.follow_ups_sent);
-line("Voice notes transcribed", report.operational.voice_notes_received);
+line("Voice notes received", report.operational.voice_notes_received);
+line("Voice replies sent", report.operational.voice_replies_sent);
+line("Audio minutes transcribed", report.operational.audio_minutes_transcribed);
+line("Transcription cost (USD)", report.operational.transcription_cost_usd);
+line("TTS characters", report.operational.tts_characters);
+line("TTS cost (USD, estimated)", report.operational.tts_cost_usd);
 line("Avg lead completeness", report.operational.lead_completeness_avg);
 line("Escalations notified", report.operational.escalations_notified);
 line("Escalations where notification FAILED", report.operational.escalations_notification_failed);

@@ -85,7 +85,26 @@ Every account — Meta WhatsApp Business Account, Anthropic API key, Supabase pr
 is in **the client's** name and billed to the client's card. YardScale has admin access only. If
 anyone proposes moving an asset into an agency account, the answer is no.
 
-## 10. When in doubt
+## 10. Voice replies are a cost and a liability decision
+
+Inbound voice notes are always transcribed and cost pennies. **Outbound** synthetic voice is off by
+default per client, and should stay off unless someone has decided otherwise on purpose:
+
+- It multiplies the cost of a conversation by roughly ten. TTS becomes ~90% of the bill.
+- A synthetic human voice makes a hedged non-commitment sound like a promise — the exact liability
+  G2–G4 exist to prevent.
+
+If it is on: never raise `max_reply_chars` to make long replies speakable, and never change
+`output_format` away from an `opus_*` value. WhatsApp only renders Ogg/Opus as a voice note and
+there is no ffmpeg available to transcode — anything else silently falls back to text.
+
+## 11. Outside business hours, say so
+
+If `business_hours` is set and the team is closed, the agent says plainly when they will pick it up.
+If hours are **not** set, it says nothing at all about timing — no "shortly", no "within the hour".
+Never put a timeframe into approved wording to fill that gap; set the hours instead.
+
+## 12. When in doubt
 
 Escalate. It is never a failure for the agent to hand to a human, and the KB requires it whenever
 the answer is not in the knowledge base. Guessing is the only unrecoverable move.

@@ -19,6 +19,11 @@ import {
   type GenerateResult,
 } from "../supabase/functions/whatsapp-agent/agent.ts";
 import { bundledConfig, type LoadedConfig } from "../supabase/functions/whatsapp-agent/config.ts";
+import type {
+  SynthesizeOptions,
+  TtsProvider,
+  TtsResult,
+} from "../supabase/functions/whatsapp-agent/tts.ts";
 import type { Usage } from "../supabase/functions/whatsapp-agent/types.ts";
 
 // ------------------------------------------------------------------ db
@@ -162,7 +167,9 @@ export class FakeDb extends Db {
     return this.insert<T>(table, row);
   }
 
-  override configRows(): Promise<Array<{ key: string; value: unknown }>> {
+  override configRows(
+    _clientSlug: string,
+  ): Promise<Array<{ client_slug: string; key: string; value: unknown }>> {
     return Promise.resolve([]);
   }
 }
@@ -172,8 +179,9 @@ export class FakeDb extends Db {
 export interface SentMessage {
   to: string;
   body: string;
-  kind: "text" | "template";
+  kind: "text" | "template" | "audio";
   template?: { name: string; language: string; params: string[] };
+  mediaId?: string;
 }
 
 export class FakeWhatsApp extends WhatsApp {
@@ -183,6 +191,23 @@ export class FakeWhatsApp extends WhatsApp {
 
   constructor() {
     super({ phoneNumberId: "fake-pnid", token: "fake-token" });
+  }
+
+  /** Stubbed media lookup, so the voice path can run with no network. */
+  mediaFixture: { url: string; mimeType: string; fileSize: number | null } | null = null;
+  mediaBytes: Uint8Array<ArrayBuffer> | null = null;
+
+  override mediaUrl(
+    _mediaId: string,
+  ): Promise<{ url: string; mimeType: string; fileSize: number | null } | null> {
+    return Promise.resolve(
+      this.mediaFixture ??
+        { url: "https://fake.local/media", mimeType: "audio/ogg; codecs=opus", fileSize: 8_000 },
+    );
+  }
+
+  override downloadMedia(_url: string): Promise<Uint8Array<ArrayBuffer> | null> {
+    return Promise.resolve(this.mediaBytes ?? new Uint8Array(8_000) as Uint8Array<ArrayBuffer>);
   }
 
   override sendText(to: string, body: string): Promise<string | null> {
@@ -211,6 +236,32 @@ export class FakeWhatsApp extends WhatsApp {
 
   override markRead(): Promise<void> {
     return Promise.resolve();
+  }
+
+  /** Uploaded audio, keyed by the media id handed back. */
+  readonly uploads = new Map<string, { bytes: Uint8Array; mimeType: string }>();
+  uploadShouldFail = false;
+
+  override uploadMedia(
+    bytes: Uint8Array<ArrayBuffer>,
+    mimeType: string,
+  ): Promise<string | null> {
+    if (this.uploadShouldFail) return Promise.reject(new Error("simulated upload failure"));
+    const id = `media-${this.uploads.size + 1}`;
+    this.uploads.set(id, { bytes, mimeType });
+    return Promise.resolve(id);
+  }
+
+  override sendAudio(to: string, mediaId: string): Promise<string | null> {
+    if (this.failFor.has(to)) return Promise.reject(new Error("simulated failure"));
+    const up = this.uploads.get(mediaId);
+    this.sent.push({
+      to,
+      body: `[audio:${mediaId}:${up?.mimeType ?? "unknown"}]`,
+      kind: "audio",
+      mediaId,
+    });
+    return Promise.resolve(`wamid.fakeaudio.${this.sent.length}`);
   }
 
   toCustomer(waId: string): SentMessage[] {
@@ -274,8 +325,54 @@ export function fakeAgent(script: ScriptedTurn[]): FakeAgentHandle {
 
 // ------------------------------------------------------------------ payloads
 
-export function config(): LoadedConfig {
-  return bundledConfig();
+export function config(overrides: Partial<LoadedConfig> = {}): LoadedConfig {
+  const base = bundledConfig();
+  return { ...base, ...overrides };
+}
+
+/** A config whose client block is patched — voice on, hours set, promo expired, etc. */
+export function configWithClient(patch: Record<string, unknown>): LoadedConfig {
+  const base = bundledConfig();
+  return { ...base, client: { ...base.client, ...patch } as typeof base.client };
+}
+
+// ------------------------------------------------------------------ tts
+
+export interface FakeTtsHandle extends TtsProvider {
+  calls: string[];
+}
+
+/** Returns a valid Ogg stream by default; `mode` forces the failure branches. */
+export function fakeTts(
+  mode: "ogg" | "mp3" | "error" | "unconfigured" = "ogg",
+): FakeTtsHandle {
+  const calls: string[] = [];
+  return {
+    name: "elevenlabs",
+    calls,
+    synthesize(text: string, _opts: SynthesizeOptions): Promise<TtsResult> {
+      calls.push(text);
+      if (mode === "error") {
+        return Promise.resolve({ ok: false, failure: "provider_error", error: "simulated 500" });
+      }
+      if (mode === "unconfigured") {
+        return Promise.resolve({ ok: false, failure: "not_configured", error: "no key" });
+      }
+      // "OggS" magic bytes, or an ID3 header to simulate the mp3 default.
+      const header = mode === "ogg" ? [0x4f, 0x67, 0x67, 0x53] : [0x49, 0x44, 0x33, 0x04];
+      const bytes = new Uint8Array([...header, ...new Uint8Array(64)]) as Uint8Array<ArrayBuffer>;
+      return Promise.resolve({
+        ok: true,
+        synthesis: {
+          bytes,
+          mimeType: mode === "ogg" ? "audio/ogg" : "audio/mpeg",
+          characters: text.length,
+          provider: "elevenlabs",
+          voiceId: "fake-voice",
+        },
+      });
+    },
+  };
 }
 
 let msgSeq = 0;

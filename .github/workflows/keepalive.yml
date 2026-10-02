@@ -21,17 +21,10 @@ jobs:
           echo "supabase rest -> $code"
           [ "$code" -lt 500 ] || exit 1
 
-  follow-ups:
-    runs-on: ubuntu-latest
-    needs: ping
-    steps:
-      - name: Run the KB §18 follow-up sweep
-        run: |
-          curl -sS -X POST \
-            -H "x-cron-secret: ${{ secrets.CRON_SECRET }}" \
-            "${{ secrets.SUPABASE_URL }}/functions/v1/whatsapp-agent/follow-ups" \
-            -H "Authorization: Bearer ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}" \
-            | tee /tmp/sweep.json
-          echo
-          # A sweep that sends nothing is the normal case; only a transport failure is an error.
-          grep -q '"candidates"' /tmp/sweep.json
+  # The KB §18 follow-up sweep is DELIBERATELY NOT scheduled.
+  #
+  # The templates are defined in config/clients/<slug>/approved-messages.json and the sender
+  # is built and tested, but nothing auto-sends. To turn it on: set FOLLOW_UPS_ENABLED=true on
+  # the function, submit the three templates to Meta, fill in their approved names, then add a
+  # job here that POSTs to /functions/v1/whatsapp-agent/follow-ups with the x-cron-secret
+  # header. Until then the endpoint answers with enabled:false and sends nothing.

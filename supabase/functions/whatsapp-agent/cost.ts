@@ -66,6 +66,44 @@ export function whatsappCostUsd(cat: BillableCategory): number {
   }
 }
 
+// ---------------------------------------------------------------- voice
+
+/**
+ * Whisper bills per minute of audio, rounded up to the second by OpenAI and billed to the
+ * nearest second here. Default $0.006/minute.
+ */
+export function sttCostUsd(seconds: number | null): number {
+  if (!seconds || seconds <= 0) return 0;
+  const perMinute = Number(env("PRICE_STT_PER_MINUTE_USD", "0.006"));
+  return (seconds / 60) * perMinute;
+}
+
+/**
+ * ElevenLabs bills per character. The default is the Starter-tier effective rate
+ * ($5 / 30,000 characters). Set PRICE_TTS_PER_1K_CHARS_USD from the plan the client is
+ * actually on — this is an estimate, and the report labels it as one.
+ */
+export function ttsCostUsd(characters: number | null): number {
+  if (!characters || characters <= 0) return 0;
+  const per1k = Number(env("PRICE_TTS_PER_1K_CHARS_USD", "0.165"));
+  return (characters / 1000) * per1k;
+}
+
+/** Everything one voice turn costs: transcription + model + synthesis + the WhatsApp message. */
+export function voiceTurnCostUsd(input: {
+  audioSeconds?: number | null;
+  usage?: Usage | null;
+  ttsCharacters?: number | null;
+  waCategory?: BillableCategory | null;
+}): number {
+  return (
+    sttCostUsd(input.audioSeconds ?? null) +
+    (input.usage ? modelCostUsd(input.usage) : 0) +
+    ttsCostUsd(input.ttsCharacters ?? null) +
+    (input.waCategory ? whatsappCostUsd(input.waCategory) : 0)
+  );
+}
+
 export function cacheHitRate(u: Usage): number {
   const total = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens;
   return total === 0 ? 0 : u.cache_read_input_tokens / total;

@@ -98,9 +98,14 @@ export class Db {
     return rows[0];
   }
 
-  /** Loader for config.ts. */
-  configRows(): Promise<Array<{ key: string; value: unknown }>> {
-    return this.select<{ key: string; value: unknown }>("mc_config", "select=key,value");
+  /** Loader for config.ts, scoped to one client. */
+  configRows(clientSlug: string): Promise<
+    Array<{ client_slug: string; key: string; value: unknown }>
+  > {
+    return this.select<{ client_slug: string; key: string; value: unknown }>(
+      "mc_config",
+      `select=client_slug,key,value&${eq("client_slug", clientSlug)}`,
+    );
   }
 }
 

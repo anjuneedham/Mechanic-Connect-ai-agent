@@ -12,18 +12,16 @@ import {
   parseWordNumber,
   type RuleId,
 } from "../supabase/functions/whatsapp-agent/guardrails.ts";
-import {
-  BUNDLED_APPROVED_FACTS,
-  BUNDLED_APPROVED_MESSAGES,
-} from "../supabase/functions/whatsapp-agent/bundled-config.ts";
+import { bundledConfig } from "../supabase/functions/whatsapp-agent/config.ts";
 import type { ApprovedFacts, LeadType } from "../supabase/functions/whatsapp-agent/types.ts";
 
-const facts = BUNDLED_APPROVED_FACTS as unknown as ApprovedFacts;
+const cfg = bundledConfig();
+const facts = cfg.approvedFacts as unknown as ApprovedFacts;
 
 /** Every KB-verbatim string, for the exemption path. */
 const approvedTexts: string[] = (() => {
   const out: string[] = [];
-  for (const v of Object.values(BUNDLED_APPROVED_MESSAGES as Record<string, unknown>)) {
+  for (const v of Object.values(cfg.approvedMessages as Record<string, unknown>)) {
     const t = (v as { text?: unknown })?.text;
     if (typeof t === "string" && t.length > 0) out.push(t);
   }
@@ -309,7 +307,7 @@ Deno.test("G6 allows the KB's own capture questions", () => {
 // ------------------------------------------------------------------ approved wording
 
 Deno.test("every KB-approved message passes its own guardrails", () => {
-  const entries = Object.entries(BUNDLED_APPROVED_MESSAGES as Record<string, unknown>);
+  const entries = Object.entries(cfg.approvedMessages as Record<string, unknown>);
   let checked = 0;
   for (const [key, val] of entries) {
     const t = (val as { text?: unknown })?.text;

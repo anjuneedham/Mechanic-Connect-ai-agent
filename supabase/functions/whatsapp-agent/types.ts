@@ -59,6 +59,8 @@ export type RoadsideCategory =
 
 export interface Contact {
   id: string;
+  /** Multi-tenant: the same person may be a customer of two clients. */
+  client_slug: string;
   wa_id: string;
   name: string | null;
   phone: string | null;
@@ -68,6 +70,7 @@ export interface Contact {
 
 export interface Conversation {
   id: string;
+  client_slug: string;
   contact_id: string;
   status: "open" | "escalated" | "human_handling" | "closed";
   window_expires_at: string | null;
@@ -152,4 +155,51 @@ export interface Usage {
   output_tokens: number;
   cache_read_input_tokens: number;
   cache_creation_input_tokens: number;
+}
+
+// ---------------------------------------------------------------- per-client config
+
+/**
+ * One client's settings (config/clients/<slug>/client.json). Secrets are never in here —
+ * they come from env, optionally suffixed per client. See .env.example.
+ */
+export interface ClientConfig {
+  slug: string;
+  name: string;
+  service_business?: string | null;
+  timezone?: string;
+  utc_offset_minutes?: number;
+  whatsapp?: {
+    phone_number_id?: string | null;
+    display_number?: string | null;
+    published_contact?: string | null;
+  };
+  /** KB §14 destinations. `email` is interface-only in v1 — nothing sends it. */
+  handoff?: {
+    whatsapp?: string | null;
+    email?: string | null;
+  };
+  /** Local 24h [open, close] per day; null means closed. Absent/empty means UNKNOWN. */
+  business_hours?: Partial<
+    Record<"sun" | "mon" | "tue" | "wed" | "thu" | "fri" | "sat", [string, string] | null>
+  >;
+  promo?: {
+    /** Inclusive ISO date. Past it, guardrail G1 stops allowing the promotional figure. */
+    inspection_promo_end_date?: string | null;
+  };
+  voice?: {
+    /** Outbound TTS. Off by default, per client, knowingly. */
+    reply_with_voice?: boolean;
+    voice_id?: string | null;
+    model_id?: string;
+    output_format?: string;
+    max_reply_chars?: number;
+    max_spoken_options?: number;
+  };
+  stt?: {
+    language?: string;
+    /** Biases Whisper toward Jamaican English, Patois and local place names. */
+    prompt_hint?: string;
+  };
+  [k: string]: unknown;
 }

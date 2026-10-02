@@ -1,123 +1,254 @@
 /**
- * voice.ts — inbound voice note transcription (spec §10).
+ * voice.ts — inbound voice note transcription.
  *
  * A large share of this audience sends a voice note rather than typing, especially when
  * stranded at the roadside. Inbound audio is downloaded, transcribed, stored in
- * mc_messages.transcript and then processed as ordinary text. The reply is always TEXT.
+ * mc_messages.transcript, and then processed as ordinary text by the SAME pipeline a typed
+ * message goes through. There is no second reply path.
  *
- * Outbound synthetic voice is deliberately NOT in v1 (§10.2):
- *  - Every reply in this system is a carefully hedged non-commitment. A synthetic human voice
- *    makes a hedge sound like a promise, which is exactly the liability G2-G4 exist to prevent.
- *  - It doubles the vendor stack for a channel where text is already native.
- *  - Text is searchable, reviewable and exportable; the KB requires every conversation to be
- *    logged and reviewable.
+ * Three things here are deliberate:
  *
- * `synthesize()` below is the seam that keeps that decision reversible without restructuring.
+ *  - OpenAI Whisper is the default, behind a provider interface, so Deepgram can be swapped
+ *    in per client by changing one env var.
+ *  - A transcript below MIN_CONFIDENCE is treated as a failure, not as input. On a roadside
+ *    call a mis-heard location is dangerous, so the agent asks the customer to type the key
+ *    detail instead of guessing.
+ *  - Length is capped BEFORE download. The webhook carries no duration, so the cap is applied
+ *    to file_size against an assumed bitrate; the exact duration comes back from Whisper
+ *    afterwards and is what gets billed.
+ *
+ * Outbound synthesis lives in tts.ts.
  */
-import { env } from "./config.ts";
+import { clientEnv, env } from "./config.ts";
+import type { ClientConfig } from "./types.ts";
 import type { WhatsApp } from "./whatsapp.ts";
 
-export type SttProvider = "none" | "openai_compatible" | "deepgram";
+export type SttProvider = "none" | "whisper" | "openai_compatible" | "deepgram";
+
+export type TranscriptionFailure =
+  | "not_configured"
+  | "too_long"
+  | "media_unavailable"
+  | "download_failed"
+  | "provider_error"
+  | "empty"
+  | "low_confidence";
 
 export interface Transcription {
   text: string | null;
   confidence: number | null;
+  /** Exact audio length, when the provider reports it. Used for cost, not for the cap. */
+  durationSeconds: number | null;
+  bytes: number | null;
   provider: SttProvider;
+  failure: TranscriptionFailure | null;
   error: string | null;
 }
 
-export function sttProvider(): SttProvider {
-  const v = env("STT_PROVIDER", "none").toLowerCase();
-  return v === "openai_compatible" || v === "deepgram" ? v : "none";
+/**
+ * Whisper is the default. `openai_compatible` is kept as an alias so an existing deployment
+ * that set it keeps working.
+ */
+export function sttProvider(slug: string | null = null): SttProvider {
+  const v = clientEnv(slug, "STT_PROVIDER", "whisper").toLowerCase();
+  if (v === "none" || v === "off" || v === "disabled") return "none";
+  if (v === "deepgram") return "deepgram";
+  if (v === "openai_compatible" || v === "whisper" || v === "openai") return "whisper";
+  return "whisper";
+}
+
+function sttKey(slug: string | null): string {
+  return clientEnv(slug, "STT_API_KEY") || clientEnv(slug, "OPENAI_API_KEY");
+}
+
+/** Below this the transcript is not trusted. */
+export function minConfidence(slug: string | null = null): number {
+  const v = Number(clientEnv(slug, "STT_MIN_CONFIDENCE", "0.6"));
+  return Number.isFinite(v) ? v : 0.6;
+}
+
+export function maxSeconds(slug: string | null = null): number {
+  const v = Number(clientEnv(slug, "VOICE_MAX_SECONDS", "120"));
+  return Number.isFinite(v) && v > 0 ? v : 120;
 }
 
 /**
- * Below this, we do not trust the transcript. Spec §10.1: ask the customer to type the key
- * detail rather than guessing at it. On a roadside call a mis-heard location is dangerous.
+ * WhatsApp voice notes are Opus mono, typically 16–24 kbps. The assumed rate converts the
+ * length cap into a byte cap; set it higher to be more permissive.
  */
-export const MIN_CONFIDENCE = Number(env("STT_MIN_CONFIDENCE", "0.6"));
+export function assumedBitrateKbps(slug: string | null = null): number {
+  const v = Number(clientEnv(slug, "VOICE_ASSUMED_BITRATE_KBPS", "24"));
+  return Number.isFinite(v) && v > 0 ? v : 24;
+}
+
+export function maxBytes(slug: string | null = null): number {
+  return Math.round((maxSeconds(slug) * assumedBitrateKbps(slug) * 1000) / 8);
+}
+
+/** Byte size estimated back into seconds, for the "too long" message. */
+export function estimateSeconds(bytes: number, slug: string | null = null): number {
+  return Math.round((bytes * 8) / (assumedBitrateKbps(slug) * 1000));
+}
+
+function fail(
+  provider: SttProvider,
+  failure: TranscriptionFailure,
+  error: string | null = null,
+  extra: Partial<Transcription> = {},
+): Transcription {
+  return {
+    text: null,
+    confidence: null,
+    durationSeconds: null,
+    bytes: null,
+    provider,
+    failure,
+    error,
+    ...extra,
+  };
+}
+
+export interface TranscribeOptions {
+  slug?: string | null;
+  client?: ClientConfig | null;
+  fetchImpl?: typeof fetch;
+}
 
 /**
  * Transcribe a WhatsApp audio message.
  *
- * Vendor-agnostic on purpose: the STT account must be in the client's name (spec §0.2) and
- * the vendor is not chosen yet (pending.json -> stt_vendor). While STT_PROVIDER is unset this
- * returns an error, and the caller sends the approved "please type it" wording.
+ * Never throws: every failure mode comes back as a `failure` the caller turns into approved
+ * wording. A voice note must never take a conversation down.
  */
 export async function transcribeVoiceNote(
   wa: WhatsApp,
   mediaId: string,
-  fetchImpl: typeof fetch = fetch,
+  opts: TranscribeOptions = {},
 ): Promise<Transcription> {
-  const provider = sttProvider();
+  const slug = opts.slug ?? null;
+  const provider = sttProvider(slug);
+  const fetchImpl = opts.fetchImpl ?? fetch;
+
   if (provider === "none") {
-    return {
-      text: null,
-      confidence: null,
-      provider,
-      error: "STT_PROVIDER is not configured (pending.json -> stt_vendor)",
-    };
+    return fail(provider, "not_configured", "STT_PROVIDER is set to none");
+  }
+  if (!sttKey(slug)) {
+    return fail(provider, "not_configured", "STT_API_KEY / OPENAI_API_KEY is not set");
   }
 
   const media = await wa.mediaUrl(mediaId);
-  if (!media) {
-    return { text: null, confidence: null, provider, error: "could not resolve media url" };
+  if (!media) return fail(provider, "media_unavailable", "could not resolve media url");
+
+  // Refuse before downloading: Whisper bills by audio length.
+  const cap = maxBytes(slug);
+  if (media.fileSize !== null && media.fileSize > cap) {
+    return fail(provider, "too_long", `file_size ${media.fileSize} exceeds cap ${cap}`, {
+      bytes: media.fileSize,
+      durationSeconds: estimateSeconds(media.fileSize, slug),
+    });
   }
+
   const bytes = await wa.downloadMedia(media.url);
   if (!bytes || bytes.length === 0) {
-    return { text: null, confidence: null, provider, error: "media download failed" };
+    return fail(provider, "download_failed", "media download returned no bytes");
+  }
+  // The declared size can be absent or wrong; the real bytes are authoritative.
+  if (bytes.length > cap) {
+    return fail(provider, "too_long", `downloaded ${bytes.length} exceeds cap ${cap}`, {
+      bytes: bytes.length,
+      durationSeconds: estimateSeconds(bytes.length, slug),
+    });
   }
 
+  let result: Transcription;
   try {
-    return provider === "deepgram"
-      ? await deepgram(bytes, media.mimeType, fetchImpl)
-      : await openAiCompatible(bytes, media.mimeType, fetchImpl);
+    result = provider === "deepgram"
+      ? await deepgram(bytes, media.mimeType, slug, opts.client ?? null, fetchImpl)
+      : await whisper(bytes, media.mimeType, slug, opts.client ?? null, fetchImpl);
   } catch (e) {
+    return fail(provider, "provider_error", e instanceof Error ? e.message : String(e), {
+      bytes: bytes.length,
+    });
+  }
+
+  result.bytes = bytes.length;
+  if (!result.text) return { ...result, failure: "empty", error: "provider returned no text" };
+
+  const floor = minConfidence(slug);
+  if (result.confidence !== null && result.confidence < floor) {
     return {
-      text: null,
-      confidence: null,
-      provider,
-      error: e instanceof Error ? e.message : String(e),
+      ...result,
+      failure: "low_confidence",
+      error: `confidence ${result.confidence} < ${floor}`,
     };
   }
+
+  // Over the cap by exact duration, even though the byte estimate let it through.
+  if (result.durationSeconds !== null && result.durationSeconds > maxSeconds(slug)) {
+    return {
+      ...result,
+      text: null,
+      failure: "too_long",
+      error: `duration ${result.durationSeconds}s`,
+    };
+  }
+  return result;
 }
 
-/** Whisper-style multipart endpoint. Works with any OpenAI-compatible transcription host. */
-async function openAiCompatible(
+// ---------------------------------------------------------------- whisper
+
+/**
+ * OpenAI Whisper, or any OpenAI-compatible transcription host.
+ *
+ * `prompt` is the lever that matters for this audience: it biases Whisper toward Jamaican
+ * English, Patois and local place names. It is a hint, not a constraint — it does not filter
+ * the output, so a mis-hint degrades accuracy but cannot invent content.
+ */
+async function whisper(
   bytes: Uint8Array<ArrayBuffer>,
   mimeType: string,
+  slug: string | null,
+  client: ClientConfig | null,
   fetchImpl: typeof fetch,
 ): Promise<Transcription> {
-  const url = env("STT_ENDPOINT", "https://api.openai.com/v1/audio/transcriptions");
+  const url = clientEnv(slug, "STT_ENDPOINT", "https://api.openai.com/v1/audio/transcriptions");
+  const hint = client?.stt?.prompt_hint ?? env("STT_PROMPT_HINT", "");
+
   const form = new FormData();
   form.append("file", new Blob([bytes], { type: mimeType }), "voice-note.ogg");
-  form.append("model", env("STT_MODEL", "whisper-1"));
+  form.append("model", clientEnv(slug, "STT_MODEL", "whisper-1"));
   form.append("response_format", "verbose_json");
-  // Jamaican English. Leaving language unset makes short clips prone to mislabelling.
-  form.append("language", env("STT_LANGUAGE", "en"));
+  // Leaving language unset makes short clips prone to being mislabelled as another language.
+  form.append("language", client?.stt?.language ?? clientEnv(slug, "STT_LANGUAGE", "en"));
+  if (hint) form.append("prompt", hint);
 
   const res = await fetchImpl(url, {
     method: "POST",
-    headers: { Authorization: `Bearer ${env("STT_API_KEY")}` },
+    headers: { Authorization: `Bearer ${sttKey(slug)}` },
     body: form,
   });
   if (!res.ok) throw new Error(`stt ${res.status}: ${(await res.text()).slice(0, 200)}`);
 
   const j = await res.json() as {
     text?: string;
+    duration?: number | string;
     segments?: Array<{ no_speech_prob?: number; avg_logprob?: number }>;
   };
+  const duration = typeof j.duration === "string" ? Number(j.duration) : j.duration;
   return {
     text: j.text?.trim() || null,
     confidence: confidenceFromSegments(j.segments),
-    provider: "openai_compatible",
+    durationSeconds: Number.isFinite(duration) ? Math.round(duration as number) : null,
+    bytes: null,
+    provider: "whisper",
+    failure: null,
     error: null,
   };
 }
 
 /**
- * Whisper-family responses carry no confidence score. Derive one from the segment stats:
- * high no-speech probability or a very negative average logprob both mean "do not trust this".
+ * Whisper responses carry no confidence score. Derive one from the segment stats: a high
+ * no-speech probability or a very negative average logprob both mean "do not trust this".
  */
 export function confidenceFromSegments(
   segments?: Array<{ no_speech_prob?: number; avg_logprob?: number }>,
@@ -133,24 +264,32 @@ export function confidenceFromSegments(
   return Math.round(worst * 100) / 100;
 }
 
+// ---------------------------------------------------------------- deepgram
+
 async function deepgram(
   bytes: Uint8Array<ArrayBuffer>,
   mimeType: string,
+  slug: string | null,
+  client: ClientConfig | null,
   fetchImpl: typeof fetch,
 ): Promise<Transcription> {
-  const url = new URL(env("STT_ENDPOINT", "https://api.deepgram.com/v1/listen"));
-  url.searchParams.set("model", env("STT_MODEL", "nova-2"));
-  url.searchParams.set("language", env("STT_LANGUAGE", "en"));
+  const url = new URL(clientEnv(slug, "STT_ENDPOINT", "https://api.deepgram.com/v1/listen"));
+  url.searchParams.set("model", clientEnv(slug, "STT_MODEL", "nova-2"));
+  url.searchParams.set("language", client?.stt?.language ?? clientEnv(slug, "STT_LANGUAGE", "en"));
   url.searchParams.set("smart_format", "true");
+  const hint = client?.stt?.prompt_hint ?? env("STT_PROMPT_HINT", "");
+  // Deepgram boosts individual terms rather than taking a free-text prompt.
+  for (const term of keywordsFromHint(hint)) url.searchParams.append("keywords", term);
 
   const res = await fetchImpl(url.toString(), {
     method: "POST",
-    headers: { Authorization: `Token ${env("STT_API_KEY")}`, "Content-Type": mimeType },
+    headers: { Authorization: `Token ${sttKey(slug)}`, "Content-Type": mimeType },
     body: bytes,
   });
   if (!res.ok) throw new Error(`stt ${res.status}: ${(await res.text()).slice(0, 200)}`);
 
   const j = await res.json() as {
+    metadata?: { duration?: number };
     results?: {
       channels?: Array<{ alternatives?: Array<{ transcript?: string; confidence?: number }> }>;
     };
@@ -159,29 +298,36 @@ async function deepgram(
   return {
     text: alt?.transcript?.trim() || null,
     confidence: alt?.confidence ?? null,
+    durationSeconds: j.metadata?.duration ? Math.round(j.metadata.duration) : null,
+    bytes: null,
     provider: "deepgram",
+    failure: null,
     error: null,
   };
 }
 
-/** True when the transcript is good enough to act on. */
-export function usable(t: Transcription): boolean {
-  if (!t.text) return false;
-  if (t.confidence === null) return true; // provider gave no score; the text is all we have
-  return t.confidence >= MIN_CONFIDENCE;
+/** Pull boostable single words out of the free-text Whisper hint, for Deepgram's keywords. */
+export function keywordsFromHint(hint: string, limit = 40): string[] {
+  if (!hint) return [];
+  const words = hint
+    .split(/[^A-Za-z']+/)
+    .filter((w) => w.length >= 3 && /^[A-Z]/.test(w));
+  return [...new Set(words)].slice(0, limit);
 }
 
-// ---------------------------------------------------------------- outbound seam
+/** True when the transcript is good enough to act on. */
+export function usable(t: Transcription): boolean {
+  return t.failure === null && !!t.text;
+}
 
-/**
- * Outbound voice is NOT built in v1 — see the header. This stub exists so it can be added
- * later without restructuring: implement it, and the send path gains an audio branch.
- */
-export function synthesize(_text: string): Promise<never> {
-  return Promise.reject(
-    new Error(
-      "Outbound voice synthesis is deliberately not implemented in v1 (spec §10.2). " +
-        "A synthetic human voice makes a hedged non-commitment sound like a promise.",
-    ),
-  );
+/** Which approved message answers this failure. */
+export function failureMessageKey(t: Transcription): string {
+  switch (t.failure) {
+    case "too_long":
+      return "voice_too_long";
+    case "not_configured":
+      return "voice_unavailable";
+    default:
+      return "transcription_failed";
+  }
 }

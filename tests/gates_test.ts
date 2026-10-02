@@ -44,11 +44,23 @@ const cfg = config();
 const ADMIN = "18765551111";
 const CUST = "18765552222";
 
-function rig(script: Parameters<typeof fakeAgent>[0], adminWaId: string | null = ADMIN) {
+function rig(
+  script: Parameters<typeof fakeAgent>[0],
+  adminWaId: string | null = ADMIN,
+  override: Partial<{ cfg: typeof cfg; tts: null }> = {},
+) {
   const db = new FakeDb();
   const wa = new FakeWhatsApp();
   const { agent, calls } = fakeAgent(script);
-  return { db, wa, agent, calls, deps: { db, cfg, wa, agent, adminWaId } };
+  const useCfg = override.cfg ?? cfg;
+  return {
+    db,
+    wa,
+    agent,
+    calls,
+    cfg: useCfg,
+    deps: { db, cfg: useCfg, wa, agent, adminWaId, tts: null },
+  };
 }
 
 // ==================================================================== gate 2

@@ -126,10 +126,11 @@ export class FollowUps {
   ) {}
 
   /** Conversations that might be due. Eligibility is decided per conversation, not in SQL. */
-  async candidates(limit = 200): Promise<Conversation[]> {
+  async candidates(clientSlug: string, limit = 200): Promise<Conversation[]> {
     return await this.db.select<Conversation>(
       "mc_conversations",
-      `select=*&closed_at=is.null&follow_ups_sent=lt.${MAX_FOLLOW_UPS}` +
+      `select=*&${eq("client_slug", clientSlug)}` +
+        `&closed_at=is.null&follow_ups_sent=lt.${MAX_FOLLOW_UPS}` +
         `&lead_type=in.(INSPECTION_LEAD,PARTS_LEAD,MECHANIC_LEAD)` +
         `&order=last_inbound_at.asc&limit=${limit}`,
     );

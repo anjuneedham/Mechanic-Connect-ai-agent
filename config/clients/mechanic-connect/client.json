@@ -1,0 +1,55 @@
+{
+  "$schema_version": 1,
+  "$note": "Per-client settings. Onboarding a new client = copy this folder, edit this file, add the client's knowledge base. No code change. Secrets never live here — see .env.example for the per-client env suffixes.",
+
+  "slug": "mechanic-connect",
+  "name": "Mechanic Connect Jamaica",
+  "service_business": "OH-PEL AUTO LIMITED",
+  "timezone": "America/Jamaica",
+  "utc_offset_minutes": -300,
+
+  "$whatsapp_note": "phone_number_id routes an inbound webhook to this client. Null means this client is only reachable as the DEFAULT_CLIENT_SLUG fallback. Set it before onboarding a second client.",
+  "whatsapp": {
+    "phone_number_id": null,
+    "display_number": null,
+    "published_contact": "876-470-3144"
+  },
+
+  "$handoff_note": "KB §14. WhatsApp is the live channel; email is interface-only in v1 (no sending provider by design). Until `whatsapp` is set, every handoff notification fails and the customer is told nothing about a handoff — that is intended, per KB §14.",
+  "handoff": {
+    "whatsapp": null,
+    "email": null
+  },
+
+  "$business_hours_note": "Local time in `timezone`, 24h, [open, close]. null = closed that day. Unsupplied until OH-PEL confirms (pending.json -> ohpel_hours). While null the agent never states hours and never states a response timeframe.",
+  "business_hours": {
+    "mon": null,
+    "tue": null,
+    "wed": null,
+    "thu": null,
+    "fri": null,
+    "sat": null,
+    "sun": null
+  },
+
+  "$promo_note": "KB §6: J$1,500 is a limited-time offer. Once this date passes, guardrail G1 drops 1500 from the approved figures and the agent can no longer quote it. ISO date (YYYY-MM-DD), inclusive. null = no end date supplied, promo treated as live.",
+  "promo": {
+    "inspection_promo_end_date": null
+  },
+
+  "$voice_note": "Inbound transcription is always on when STT is configured. Outbound voice is OFF by default: a synthetic voice makes a hedged non-commitment sound like a promise, which is what guardrails G2-G4 exist to prevent. Turn it on per client, knowingly.",
+  "voice": {
+    "reply_with_voice": false,
+    "voice_id": null,
+    "model_id": "eleven_turbo_v2_5",
+    "output_format": "opus_48000_64",
+    "max_reply_chars": 600,
+    "max_spoken_options": 3
+  },
+
+  "$stt_note": "prompt_hint is passed to Whisper to bias it toward Jamaican English, Patois and local place names. It is a hint, not a filter — it does not constrain the output.",
+  "stt": {
+    "language": "en",
+    "prompt_hint": "Jamaican English and Patois, automotive roadside assistance. Likely words: bruk down, cyaan, nah start, dead battery, flat tyre, tow, wrecker, mi car, deh pon, inna. Jamaican parishes and places: Kingston, St Andrew, Portmore, Spanish Town, Mandeville, Montego Bay, Ocho Rios, Ochi, May Pen, Bushy Park, Half Way Tree, Papine, Portland, St Elizabeth, Clarendon, Trelawny. Vehicle makes: Toyota, Honda, Nissan, Suzuki, Mitsubishi, Probox, Fit, Axio, Corolla."
+  }
+}
